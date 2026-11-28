@@ -550,16 +550,17 @@ impl MacTextSystemState {
                 let length = utf16_end - utf16_start;
                 let cf_range = CFRange::init(utf16_start, length);
                 let font = &self.fonts[run.font_id.0];
+                let run_size = run.font_size.unwrap_or(font_size);
 
                 let font_metrics = font.metrics();
-                let font_scale = f32::from(font_size) / font_metrics.units_per_em as f32;
+                let font_scale = f32::from(run_size) / font_metrics.units_per_em as f32;
                 max_ascent = max_ascent.max(font_metrics.ascent * font_scale);
                 max_descent = max_descent.max(-font_metrics.descent * font_scale);
 
                 let font_size = if break_ligature {
-                    px(f32::from(font_size).next_up())
+                    px(f32::from(run_size).next_up())
                 } else {
-                    font_size
+                    run_size
                 };
                 unsafe {
                     string.set_attribute(
@@ -584,13 +585,22 @@ impl MacTextSystemState {
                     .downcast::<CTFont>()
                     .unwrap()
             };
+            // A run set at its own size (`Font::size`) paints at that size.
+            // The line's runs alternate a hair above it (`next_up`, which
+            // breaks ligatures between runs), so compare loosely.
+            let shaped_size = font.pt_size() as f32;
+            let run_size =
+                ((shaped_size - f32::from(font_size)).abs() > 0.01).then(|| px(shaped_size));
             let font_id = self.id_for_native_font(font);
 
             let glyphs = match runs.last_mut() {
-                Some(run) if run.font_id == font_id => &mut run.glyphs,
+                Some(run) if run.font_id == font_id && run.font_size == run_size => {
+                    &mut run.glyphs
+                }
                 _ => {
                     runs.push(ShapedRun {
                         font_id,
+                        font_size: run_size,
                         glyphs: Vec::with_capacity(run.glyph_count().try_into().unwrap_or(0)),
                     });
                     &mut runs.last_mut().unwrap().glyphs
@@ -777,6 +787,7 @@ mod tests {
         let mut style = FontRun {
             font_id,
             len: line.len(),
+            font_size: None,
         };
 
         let layout = fonts.layout_line(line, px(16.), &[style]);
@@ -798,10 +809,12 @@ mod tests {
             FontRun {
                 len: "\u{feff}".len(),
                 font_id,
+                font_size: None,
             },
             FontRun {
                 len: "ab".len(),
                 font_id,
+                font_size: None,
             },
         ];
         let layout = fonts.layout_line(line, px(16.), font_runs);
@@ -814,14 +827,35 @@ mod tests {
     }
 
     #[test]
+    fn a_run_with_its_own_size_shapes_and_paints_at_it() {
+        let fonts = MacTextSystem::new();
+        let font_id = fonts.font_id(&font("Helvetica")).unwrap();
+        // "mmmm" at the line's 16, then "mmmm" at 12.
+        let runs = &[
+            FontRun { font_id, len: 4, font_size: None },
+            FontRun { font_id, len: 4, font_size: Some(px(12.)) },
+        ];
+        let layout = fonts.layout_line("mmmmmmmm", px(16.), runs);
+        assert_eq!(layout.runs.len(), 2);
+        assert_eq!(layout.runs[0].font_size, None);
+        let small = layout.runs[1].font_size.expect("the 12pt run keeps its size");
+        assert!((f32::from(small) - 12.).abs() < 0.01);
+        // Its glyphs advance by 12/16 of the line's.
+        let g = |run: usize, ix: usize| f32::from(layout.runs[run].glyphs[ix].position.x);
+        let big = g(0, 1) - g(0, 0);
+        let little = g(1, 1) - g(1, 0);
+        assert!((little / big - 0.75).abs() < 0.01, "{little} vs {big}");
+    }
+
+    #[test]
     fn test_layout_line_zwnj_insertion() {
         let fonts = MacTextSystem::new();
         let font_id = fonts.font_id(&font("Helvetica")).unwrap();
 
         let text = "hello world";
         let font_runs = &[
-            FontRun { font_id, len: 5 }, // "hello"
-            FontRun { font_id, len: 6 }, // " world"
+            FontRun { font_id, len: 5, font_size: None }, // "hello"
+            FontRun { font_id, len: 6, font_size: None }, // " world"
         ];
 
         let layout = fonts.layout_line(text, px(16.), font_runs);
@@ -841,11 +875,12 @@ mod tests {
         // Test with different font runs - should not insert ZWNJ
         let font_id2 = fonts.font_id(&font("Times")).unwrap_or(font_id);
         let font_runs_different = &[
-            FontRun { font_id, len: 5 }, // "hello"
+            FontRun { font_id, len: 5, font_size: None }, // "hello"
             // " world"
             FontRun {
                 font_id: font_id2,
                 len: 6,
+                font_size: None,
             },
         ];
 
@@ -870,15 +905,15 @@ mod tests {
         let font_id = fonts.font_id(&font("Helvetica")).unwrap();
 
         let text = "hello";
-        let font_runs = &[FontRun { font_id, len: 5 }];
+        let font_runs = &[FontRun { font_id, len: 5, font_size: None }];
         let layout = fonts.layout_line(text, px(16.), font_runs);
         assert_eq!(layout.len, text.len());
 
         let text = "abc";
         let font_runs = &[
-            FontRun { font_id, len: 1 }, // "a"
-            FontRun { font_id, len: 1 }, // "b"
-            FontRun { font_id, len: 1 }, // "c"
+            FontRun { font_id, len: 1, font_size: None }, // "a"
+            FontRun { font_id, len: 1, font_size: None }, // "b"
+            FontRun { font_id, len: 1, font_size: None }, // "c"
         ];
         let layout = fonts.layout_line(text, px(16.), font_runs);
         assert_eq!(layout.len, text.len());

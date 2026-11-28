@@ -712,6 +712,7 @@ mod tests {
                     fallbacks: None,
                     weight: FontWeight::default(),
                     style: FontStyle::Normal,
+                    size: None,
                 },
                 ..Default::default()
             })

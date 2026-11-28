@@ -146,6 +146,13 @@ impl TextSystem {
     ///
     /// Panics if the font and none of the fallbacks can be resolved.
     pub fn resolve_font(&self, font: &Font) -> FontId {
+        // A run's size override picks no other face.
+        if font.size.is_some() {
+            return self.resolve_font(&Font {
+                size: None,
+                ..font.clone()
+            });
+        }
         if let Ok(font_id) = self.font_id(font) {
             return font_id;
         }
@@ -215,6 +222,7 @@ impl TextSystem {
                 &[FontRun {
                     len: buffer.len(),
                     font_id,
+                    font_size: None,
                 }],
             )
             .width
@@ -554,8 +562,10 @@ impl WindowTextSystem {
                 };
 
                 let font_id = self.resolve_font(&run.font);
+                let font_size = run.font.size;
                 if let Some(font_run) = font_runs.last_mut()
                     && font_id == font_run.font_id
+                    && font_size == font_run.font_size
                     && !decoration_changed
                 {
                     font_run.len += run_len_within_line;
@@ -563,6 +573,7 @@ impl WindowTextSystem {
                     font_runs.push(FontRun {
                         len: run_len_within_line,
                         font_id,
+                        font_size,
                     });
                 }
 
@@ -668,8 +679,10 @@ impl WindowTextSystem {
             };
 
             let font_id = self.resolve_font(&run.font);
+            let font_size = run.font.size;
             if let Some(font_run) = font_runs.last_mut()
                 && font_id == font_run.font_id
+                && font_size == font_run.font_size
                 && !decoration_changed
             {
                 font_run.len += run.len;
@@ -677,6 +690,7 @@ impl WindowTextSystem {
                 font_runs.push(FontRun {
                     len: run.len,
                     font_id,
+                    font_size,
                 });
             }
         }
@@ -704,6 +718,7 @@ impl WindowTextSystem {
                 &[FontRun {
                     len: buffer.len(),
                     font_id,
+                    font_size: None,
                 }],
                 None,
             )
@@ -750,8 +765,10 @@ impl WindowTextSystem {
             };
 
             let font_id = self.resolve_font(&run.font);
+            let font_size = run.font.size;
             if let Some(font_run) = font_runs.last_mut()
                 && font_id == font_run.font_id
+                && font_size == font_run.font_size
                 && !decoration_changed
             {
                 font_run.len += run.len;
@@ -759,6 +776,7 @@ impl WindowTextSystem {
                 font_runs.push(FontRun {
                     len: run.len,
                     font_id,
+                    font_size,
                 });
             }
         }
@@ -812,8 +830,10 @@ impl WindowTextSystem {
             };
 
             let font_id = self.resolve_font(&run.font);
+            let font_size = run.font.size;
             if let Some(font_run) = font_runs.last_mut()
                 && font_id == font_run.font_id
+                && font_size == font_run.font_size
                 && !decoration_changed
             {
                 font_run.len += run.len;
@@ -821,6 +841,7 @@ impl WindowTextSystem {
                 font_runs.push(FontRun {
                     len: run.len,
                     font_id,
+                    font_size,
                 });
             }
         }
@@ -1065,6 +1086,11 @@ pub struct Font {
 
     /// The font style.
     pub style: FontStyle,
+
+    /// A size for text set in this font, overriding the text style's size
+    /// for its runs (inline code a step under the prose around it). The
+    /// line keeps its own size, metrics and line height.
+    pub size: Option<Pixels>,
 }
 
 impl Default for Font {
@@ -1081,6 +1107,7 @@ pub fn font(family: impl Into<SharedString>) -> Font {
         weight: FontWeight::default(),
         style: FontStyle::default(),
         fallbacks: None,
+        size: None,
     }
 }
 

@@ -8,7 +8,7 @@ use gpui::{
     Bounds, DevicePixels, Font, FontFallbacks, FontFeatures, FontId, FontMetrics, FontRun, GlyphId,
     LineLayout, Pixels, PlatformTextSystem, RenderGlyphParams, SUBPIXEL_VARIANTS_X,
     SUBPIXEL_VARIANTS_Y, ShapedGlyph, ShapedRun, SharedString, Size, TextRenderingMode, point,
-    size,
+    px, size,
 };
 
 use itertools::Itertools;
@@ -493,6 +493,14 @@ impl CosmicTextSystemState {
                 .style(primary_style)
                 .weight(primary_weight)
                 .font_features(primary_features.clone());
+            // A run set at its own size (`Font::size`).
+            let run_metrics = run
+                .font_size
+                .map(|size| cosmic_text::Metrics::new(f32::from(size), f32::from(size)));
+            let primary_attrs = match run_metrics {
+                Some(metrics) => primary_attrs.metrics(metrics),
+                None => primary_attrs,
+            };
             let fallback_attrs: SmallVec<[Attrs<'_>; 4]> = fallback_chain
                 .iter()
                 .map(|(fb_id, fb_name)| {
@@ -503,6 +511,10 @@ impl CosmicTextSystemState {
                         .style(primary_style)
                         .weight(primary_weight)
                         .font_features(primary_features.clone())
+                })
+                .map(|attrs| match run_metrics {
+                    Some(metrics) => attrs.metrics(metrics),
+                    None => attrs,
                 })
                 .collect();
 
@@ -595,14 +607,17 @@ impl CosmicTextSystemState {
                 is_emoji,
             };
 
+            let run_size = ((glyph.font_size - f32::from(font_size)).abs() > 0.01)
+                .then(|| px(glyph.font_size));
             if let Some(last_run) = runs
                 .last_mut()
-                .filter(|last_run| last_run.font_id == font_id)
+                .filter(|last_run| last_run.font_id == font_id && last_run.font_size == run_size)
             {
                 last_run.glyphs.push(shaped_glyph);
             } else {
                 runs.push(ShapedRun {
                     font_id,
+                    font_size: run_size,
                     glyphs: vec![shaped_glyph],
                 });
             }

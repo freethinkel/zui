@@ -724,6 +724,7 @@ pub trait Styled: Sized {
             fallbacks,
             weight,
             style,
+            size: _,
         } = font;
 
         let text_style = self.text_style();

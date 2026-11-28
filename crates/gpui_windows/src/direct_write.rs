@@ -459,6 +459,7 @@ impl DirectWriteState {
             ref fallbacks,
             weight,
             style,
+            size: None,
         }: &Font,
         collection: &IDWriteFontCollection1,
         factory: &IDWriteFactory5,
@@ -1585,7 +1586,11 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
             }
             glyph_idx += cluster_glyph_count;
         }
-        context.runs.push(ShapedRun { font_id, glyphs });
+        context.runs.push(ShapedRun {
+            font_id,
+            font_size: None,
+            glyphs,
+        });
         Ok(())
     }
 
@@ -1756,6 +1761,7 @@ fn font_face_to_font(font_face: &IDWriteFontFace3, locale: &HSTRING) -> Option<F
         weight: font_weight_from_dwrite(weight),
         style: font_style_from_dwrite(style),
         fallbacks: None,
+        size: None,
     })
 }
 
