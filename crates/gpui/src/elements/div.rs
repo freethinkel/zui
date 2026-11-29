@@ -2779,6 +2779,17 @@ impl Interactivity {
                         }
 
                         let mut pending_mouse_down = pending_mouse_down.borrow_mut();
+                        // A press is only a drag while its button is still
+                        // held. One whose release this element never saw (it
+                        // wasn't painted that frame) would otherwise turn the
+                        // next plain hover into a drag.
+                        if pending_mouse_down
+                            .as_ref()
+                            .is_some_and(|down| event.pressed_button != Some(down.button))
+                        {
+                            pending_mouse_down.take();
+                            return;
+                        }
                         if let Some(mouse_down) = pending_mouse_down.clone()
                             && !cx.has_active_drag()
                             && (event.position - mouse_down.position).magnitude() > DRAG_THRESHOLD
