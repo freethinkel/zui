@@ -459,7 +459,8 @@ impl DirectWriteState {
             ref fallbacks,
             weight,
             style,
-            size: None,
+            // a run's own size doesn't pick the face
+            size: _,
         }: &Font,
         collection: &IDWriteFontCollection1,
         factory: &IDWriteFactory5,
