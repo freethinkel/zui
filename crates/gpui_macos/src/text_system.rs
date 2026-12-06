@@ -153,9 +153,17 @@ impl PlatformTextSystem for MacTextSystem {
                 lock.font_ids_by_font_key[&font_key].as_ref()
             };
 
+            // Snap each face's weight to the nearest hundred: font-kit maps
+            // Core Text weights piecewise-linearly, so SF's Medium (0.23)
+            // reads as 530, and CSS matching then resolves a 500 request
+            // to Regular (400 is tried before anything above 500).
             let candidate_properties = candidates
                 .iter()
-                .map(|font_id| lock.fonts[font_id.0].properties())
+                .map(|font_id| {
+                    let mut properties = lock.fonts[font_id.0].properties();
+                    properties.weight.0 = (properties.weight.0 / 100.0).round() * 100.0;
+                    properties
+                })
                 .collect::<SmallVec<[_; 4]>>();
 
             let ix = font_kit::matching::find_best_match(
@@ -778,6 +786,21 @@ mod lenient_font_attributes {
 mod tests {
     use crate::MacTextSystem;
     use gpui::{FontRun, GlyphId, PlatformTextSystem, font, px};
+
+    #[test]
+    fn system_ui_medium_resolves_to_its_own_face() {
+        let fonts = MacTextSystem::new();
+        let family = font(".SystemUIFont");
+        let with = |weight| gpui::Font {
+            weight,
+            ..family.clone()
+        };
+        let regular = fonts.font_id(&family).unwrap();
+        let medium = fonts.font_id(&with(gpui::FontWeight::MEDIUM)).unwrap();
+        let semibold = fonts.font_id(&with(gpui::FontWeight::SEMIBOLD)).unwrap();
+        assert_ne!(medium, regular, "Medium fell back to Regular");
+        assert_ne!(medium, semibold);
+    }
 
     #[test]
     fn test_layout_line_bom_char() {
