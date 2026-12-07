@@ -457,7 +457,7 @@ unsafe fn build_window_class(name: &'static str, superclass: &Class) -> *const C
         );
         decl.add_method(
             sel!(canBecomeKeyWindow),
-            yes as extern "C" fn(&Object, Sel) -> BOOL,
+            can_become_key_window as extern "C" fn(&Object, Sel) -> BOOL,
         );
         decl.add_method(
             sel!(windowDidResize:),
@@ -2353,6 +2353,26 @@ unsafe fn drop_window_state(object: &Object) {
 
 extern "C" fn yes(_: &Object, _: Sel) -> BOOL {
     YES
+}
+
+/// Every window can take key except an anchored popup that doesn't grab: a click in a
+/// tooltip-like or context menu must not deactivate the window that opened it.
+extern "C" fn can_become_key_window(this: &Object, _: Sel) -> BOOL {
+    unsafe {
+        let raw: *mut c_void = *this.get_ivar(WINDOW_STATE_IVAR);
+        if raw.is_null() {
+            return YES;
+        }
+        let state = get_window_state(this);
+        // AppKit can ask from inside a call that holds the lock; answer as before then.
+        let Some(state) = state.try_lock() else {
+            return YES;
+        };
+        match &state.popup_options {
+            Some(options) if !options.grab => NO,
+            _ => YES,
+        }
+    }
 }
 
 extern "C" fn dealloc_window(this: &Object, _: Sel) {
