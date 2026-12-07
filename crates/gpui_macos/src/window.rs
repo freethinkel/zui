@@ -624,6 +624,8 @@ struct MacWindowState {
     accesskit_adapter: Option<accesskit_macos::SubclassingAdapter>,
     // The parent window if this window is a sheet (Dialog kind)
     sheet_parent: Option<id>,
+    /// Set for an anchored popup, which re-places itself whenever it's resized.
+    popup_options: Option<gpui::popup::PopupOptions>,
 }
 
 impl MacWindowState {
@@ -1058,6 +1060,10 @@ impl MacWindow {
                 closed: Arc::new(AtomicBool::new(false)),
                 accesskit_adapter: None,
                 sheet_parent: None,
+                popup_options: match &kind {
+                    WindowKind::AnchoredPopup(options) => Some(options.clone()),
+                    _ => None,
+                },
             })));
 
             (*native_window).set_ivar(
@@ -1391,6 +1397,7 @@ impl PlatformWindow for MacWindow {
         let this = self.0.lock();
         let window = this.native_window;
         let closed = this.closed.clone();
+        let popup_options = this.popup_options.clone();
         this.foreground_executor
             .spawn(async move {
                 if_window_not_closed(closed, || unsafe {
@@ -1398,6 +1405,14 @@ impl PlatformWindow for MacWindow {
                         width: size.width.as_f32() as f64,
                         height: size.height.as_f32() as f64,
                     });
+                    // A popup's placement depends on its size (it may flip or slide).
+                    if let Some(options) = popup_options {
+                        let parent = native_window_for_handle(options.parent);
+                        if !parent.is_null() {
+                            let top_left = popup_top_left(parent, &options, size);
+                            NSWindow::setFrameTopLeftPoint_(window, top_left);
+                        }
+                    }
                 })
             })
             .detach();
