@@ -25,11 +25,23 @@ impl Main {
         if let Some(menu) = self.menu.take() {
             menu.update(cx, |_, window, _| window.remove_window()).ok();
         }
+        // ANCHORED_POPUP_FIT=1: open as Commutator does, 1×1, without key, and fit to content.
+        let fit = std::env::var_os("ANCHORED_POPUP_FIT").is_some();
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                 point(px(0.), px(0.)),
-                size(px(220.), px(ROW * ITEMS.len() as f32 + 8.)),
+                if fit {
+                    size(px(1.), px(1.))
+                } else {
+                    size(px(220.), px(ROW * ITEMS.len() as f32 + 8.))
+                },
             ))),
+            focus: !fit,
+            window_background: if fit {
+                gpui::WindowBackgroundAppearance::Transparent
+            } else {
+                gpui::WindowBackgroundAppearance::Opaque
+            },
             titlebar: None,
             is_movable: false,
             is_resizable: false,
@@ -43,7 +55,7 @@ impl Main {
                     | PopupConstraintAdjustment::SLIDE_X
                     | PopupConstraintAdjustment::SLIDE_Y,
                 offset: point(px(0.), px(0.)),
-                grab: true,
+                grab: !fit,
             }),
             ..Default::default()
         };
@@ -92,8 +104,9 @@ impl Menu {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         // A grabbing popup is key; losing key (a click in the parent or another app) closes it.
-        cx.observe_window_activation(window, |_, window, _| {
-            if !window.is_window_active() {
+        let fit = std::env::var_os("ANCHORED_POPUP_FIT").is_some();
+        cx.observe_window_activation(window, move |_, window, _| {
+            if !fit && !window.is_window_active() {
                 window.remove_window();
             }
         })
@@ -104,6 +117,37 @@ impl Menu {
 
 impl Render for Menu {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let fit = std::env::var_os("ANCHORED_POPUP_FIT").is_some();
+        let menu = self.render_menu(cx);
+        if !fit {
+            return menu.into_any_element();
+        }
+        // The root always fills the window; an absolute child sizes to its content.
+        div().size_full().child(
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .child(menu.w(px(220.)))
+            .child(
+                gpui::canvas(
+                    |_, _, _| (),
+                    |bounds, _, window, _| {
+                        eprintln!("fit: card {:?}, viewport {:?}", bounds.size, window.viewport_size());
+                        if bounds.size != window.viewport_size() {
+                            window.resize(bounds.size);
+                        }
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            ))
+            .into_any_element()
+    }
+}
+
+impl Menu {
+    fn render_menu(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         div()
             .track_focus(&self.focus)
             .on_key_down(|event: &gpui::KeyDownEvent, window, _| {
