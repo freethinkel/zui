@@ -132,3 +132,151 @@ bitflags! {
 #[derive(Debug, Error)]
 #[error("popups are not supported on this platform")]
 pub struct PopupNotSupportedError;
+
+impl PopupAnchor {
+    /// Horizontal (-1 left, 0 center, 1 right) and vertical (-1 top, 0 center, 1 bottom) sides.
+    fn sides(self) -> (i8, i8) {
+        match self {
+            Self::Center => (0, 0),
+            Self::Top => (0, -1),
+            Self::Bottom => (0, 1),
+            Self::Left => (-1, 0),
+            Self::Right => (1, 0),
+            Self::TopLeft => (-1, -1),
+            Self::BottomLeft => (-1, 1),
+            Self::TopRight => (1, -1),
+            Self::BottomRight => (1, 1),
+        }
+    }
+}
+
+impl PopupGravity {
+    fn sides(self) -> (i8, i8) {
+        match self {
+            Self::Center => (0, 0),
+            Self::Top => (0, -1),
+            Self::Bottom => (0, 1),
+            Self::Left => (-1, 0),
+            Self::Right => (1, 0),
+            Self::TopLeft => (-1, -1),
+            Self::BottomLeft => (-1, 1),
+            Self::TopRight => (1, -1),
+            Self::BottomRight => (1, 1),
+        }
+    }
+}
+
+/// Places a popup for platforms that position windows themselves (everything but Wayland).
+///
+/// `anchor_rect` and `area` are in one top-down space (screen coordinates on macOS); `area` is
+/// where the popup must fit, typically the visible frame of the parent's screen.
+// ponytail: RESIZE_X/RESIZE_Y are ignored (the popup keeps its size), add them when a popup
+// taller than a screen shows up.
+pub fn place_popup(
+    options: &PopupOptions,
+    anchor_rect: Bounds<f32>,
+    size: crate::Size<f32>,
+    area: Bounds<f32>,
+) -> Bounds<f32> {
+    let (ax, ay) = options.anchor.sides();
+    let (gx, gy) = options.gravity.sides();
+    let adjust = options.constraint_adjustment;
+    let x = place_axis(
+        anchor_rect.origin.x,
+        anchor_rect.size.width,
+        size.width,
+        options.offset.x.as_f32(),
+        (ax, gx),
+        (area.origin.x, area.origin.x + area.size.width),
+        adjust.contains(PopupConstraintAdjustment::FLIP_X),
+        adjust.contains(PopupConstraintAdjustment::SLIDE_X),
+    );
+    let y = place_axis(
+        anchor_rect.origin.y,
+        anchor_rect.size.height,
+        size.height,
+        options.offset.y.as_f32(),
+        (ay, gy),
+        (area.origin.y, area.origin.y + area.size.height),
+        adjust.contains(PopupConstraintAdjustment::FLIP_Y),
+        adjust.contains(PopupConstraintAdjustment::SLIDE_Y),
+    );
+    Bounds::new(crate::point(x, y), size)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn place_axis(
+    start: f32,
+    len: f32,
+    size: f32,
+    offset: f32,
+    (anchor, gravity): (i8, i8),
+    (min, max): (f32, f32),
+    flip: bool,
+    slide: bool,
+) -> f32 {
+    let at = |anchor: i8, gravity: i8, offset: f32| {
+        let point = start + len * (anchor as f32 + 1.) / 2.;
+        point + size * (gravity as f32 - 1.) / 2. + offset
+    };
+    let fits = |pos: f32| pos >= min && pos + size <= max;
+    let mut pos = at(anchor, gravity, offset);
+    if flip && !fits(pos) {
+        let flipped = at(-anchor, -gravity, -offset);
+        if fits(flipped) {
+            pos = flipped;
+        }
+    }
+    if slide {
+        pos = pos.min(max - size).max(min);
+    }
+    pos
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{EmptyView, WindowHandle, WindowId, px, size};
+
+    fn options(constraint_adjustment: PopupConstraintAdjustment) -> PopupOptions {
+        PopupOptions {
+            parent: WindowHandle::<EmptyView>::new(WindowId::from(1u64)).into(),
+            anchor_rect: Bounds::default(),
+            anchor: PopupAnchor::BottomLeft,
+            gravity: PopupGravity::BottomRight,
+            constraint_adjustment,
+            offset: crate::point(px(0.), px(4.)),
+            grab: true,
+        }
+    }
+
+    #[test]
+    fn drops_below_flips_above_and_slides() {
+        let area = Bounds::new(crate::point(0., 0.), size(1000., 800.));
+        let button = Bounds::new(crate::point(100., 100.), size(80., 20.));
+        let menu = size(200., 300.);
+        let all = PopupConstraintAdjustment::all();
+
+        // Below the button, left edges aligned, 4px gap.
+        let placed = place_popup(&options(all), button, menu, area);
+        assert_eq!(placed.origin, crate::point(100., 124.));
+
+        // No room below: flips above, the gap mirrored.
+        let low = Bounds::new(crate::point(100., 700.), size(80., 20.));
+        assert_eq!(place_popup(&options(all), low, menu, area).origin.y, 396.);
+
+        // Off the right edge: flips to align right edges.
+        let right = Bounds::new(crate::point(950., 100.), size(40., 20.));
+        assert_eq!(place_popup(&options(all), right, menu, area).origin.x, 790.);
+
+        // Flipping doesn't fit either: slides back in.
+        let slide = PopupConstraintAdjustment::SLIDE_X;
+        assert_eq!(place_popup(&options(slide), right, menu, area).origin.x, 800.);
+
+        // No adjustment: placed as asked, off-screen.
+        assert_eq!(
+            place_popup(&options(PopupConstraintAdjustment::empty()), low, menu, area).origin.y,
+            724.
+        );
+    }
+}

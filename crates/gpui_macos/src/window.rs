@@ -874,7 +874,7 @@ impl MacWindow {
         foreground_executor: ForegroundExecutor,
         background_executor: BackgroundExecutor,
         renderer_context: renderer::Context,
-    ) -> Self {
+    ) -> anyhow::Result<Self> {
         unsafe {
             let pool = NSAutoreleasePool::new(nil);
 
@@ -948,12 +948,29 @@ impl MacWindow {
                 NSScreen::frame(screen)
             });
 
+            // An anchored popup's top-left point comes from its parent, not from `bounds`.
+            let popup = match &kind {
+                WindowKind::AnchoredPopup(options) => {
+                    let parent = native_window_for_handle(options.parent);
+                    if parent.is_null() {
+                        pool.drain();
+                        anyhow::bail!("popup parent window not found");
+                    }
+                    Some((parent, popup_top_left(parent, options, bounds.size)))
+                }
+                _ => None,
+            };
+            let focus = match &kind {
+                WindowKind::AnchoredPopup(options) => focus && options.grab,
+                _ => focus,
+            };
+
             let window_rect = NSRect::new(
-                NSPoint::new(
+                popup.map(|(_, top_left)| top_left).unwrap_or(NSPoint::new(
                     screen_frame.origin.x + bounds.origin.x.as_f32() as f64,
                     screen_frame.origin.y
                         + (display.bounds().size.height - bounds.origin.y).as_f32() as f64,
-                ),
+                )),
                 NSSize::new(
                     bounds.size.width.as_f32() as f64,
                     bounds.size.height.as_f32() as f64,
@@ -1138,6 +1155,14 @@ impl MacWindow {
                         NSWindowCollectionBehavior::NSWindowCollectionBehaviorCanJoinAllSpaces |
                         NSWindowCollectionBehavior::NSWindowCollectionBehaviorFullScreenAuxiliary
                     );
+                    // A child window moves, hides and minimizes with its parent.
+                    if let Some((parent, _)) = popup {
+                        let _: () = msg_send![
+                            parent,
+                            addChildWindow: native_window
+                            ordered: NSWindowOrderingMode::NSWindowAbove
+                        ];
+                    }
                 }
                 WindowKind::Dialog => {
                     if !main_window.is_null() {
@@ -1205,7 +1230,7 @@ impl MacWindow {
 
             pool.drain();
 
-            window
+            Ok(window)
         }
     }
 
@@ -1321,6 +1346,10 @@ impl Drop for MacWindow {
                 unsafe {
                     if let Some(parent) = sheet_parent {
                         let _: () = msg_send![parent, endSheet: window];
+                    }
+                    let parent: id = msg_send![window, parentWindow];
+                    if !parent.is_null() {
+                        let _: () = msg_send![parent, removeChildWindow: window];
                     }
                     window.close();
                     window.autorelease();
@@ -3603,5 +3632,63 @@ mod tests {
     #[test]
     fn display_id_for_screen_returns_none_for_null_screen() {
         assert_eq!(display_id_for_screen(nil), None);
+    }
+}
+
+/// The gpui window (or panel) whose handle is `handle`, or nil.
+unsafe fn native_window_for_handle(handle: AnyWindowHandle) -> id {
+    unsafe {
+        let app = NSApplication::sharedApplication(nil);
+        let windows: id = msg_send![app, windows];
+        let count: NSUInteger = msg_send![windows, count];
+        for i in 0..count {
+            let window: id = msg_send![windows, objectAtIndex: i];
+            let ours: BOOL = msg_send![window, isKindOfClass: WINDOW_CLASS];
+            let panel: BOOL = msg_send![window, isKindOfClass: PANEL_CLASS];
+            if (ours == YES || panel == YES) && get_window_state(&*window).lock().handle == handle
+            {
+                return window;
+            }
+        }
+        nil
+    }
+}
+
+/// Where an anchored popup's top-left corner goes, in Cocoa screen coordinates.
+unsafe fn popup_top_left(
+    parent: id,
+    options: &gpui::popup::PopupOptions,
+    popup_size: Size<Pixels>,
+) -> NSPoint {
+    unsafe {
+        // Cocoa's screen space grows up from the primary screen's bottom; placement works
+        // top-down, so flip around the primary screen's height.
+        let primary = cocoa::foundation::NSArray::objectAtIndex(NSScreen::screens(nil), 0);
+        let height = NSScreen::frame(primary).size.height;
+        let top_down = |r: NSRect| {
+            Bounds::new(
+                point(r.origin.x as f32, (height - r.origin.y - r.size.height) as f32),
+                size(r.size.width as f32, r.size.height as f32),
+            )
+        };
+
+        let view = get_window_state(&*parent).lock().native_view.as_ptr();
+        let in_window: NSRect = msg_send![view, convertRect: NSView::bounds(view) toView: nil];
+        let content = top_down(msg_send![parent, convertRectToScreen: in_window]);
+        let screen: id = msg_send![parent, screen];
+        let screen = if screen.is_null() { primary } else { screen };
+        let area = top_down(NSScreen::visibleFrame(screen));
+
+        let anchor = Bounds::new(
+            content.origin + options.anchor_rect.origin.map(|p| p.as_f32()),
+            options.anchor_rect.size.map(|p| p.as_f32()),
+        );
+        let placed = gpui::popup::place_popup(
+            options,
+            anchor,
+            popup_size.map(|p| p.as_f32()),
+            area,
+        );
+        NSPoint::new(placed.origin.x as f64, height - placed.origin.y as f64)
     }
 }
