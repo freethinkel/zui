@@ -309,6 +309,13 @@ unsafe fn build_classes() {
                 accepts_first_mouse as extern "C" fn(&Object, Sel, id) -> BOOL,
             );
 
+            // A click on the view takes AppKit's keyboard back from a native
+            // child (a web view, say) that had it, as any AppKit view would.
+            decl.add_method(
+                sel!(acceptsFirstResponder),
+                accepts_first_responder as extern "C" fn(&Object, Sel) -> BOOL,
+            );
+
             decl.add_method(
                 sel!(_opaqueRectForWindowMoveWhenInTitlebar),
                 opaque_rect_for_window_move_when_in_titlebar
@@ -3295,6 +3302,10 @@ extern "C" fn accepts_first_mouse(this: &Object, _: Sel, _: id) -> BOOL {
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.as_ref().lock();
     lock.first_mouse = true;
+    YES
+}
+
+extern "C" fn accepts_first_responder(_: &Object, _: Sel) -> BOOL {
     YES
 }
 
