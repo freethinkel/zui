@@ -2094,11 +2094,19 @@ impl PlatformWindow for MacWindow {
         if visible {
             state.overlay_renderer.as_mut().unwrap().draw(&overlay);
         } else {
-            state
-                .overlay_renderer
-                .as_mut()
-                .unwrap()
-                .trim_idle_resources();
+            // Hidden, its layer still held the three window-sized drawables
+            // of its last visible frame (~40 MB each on a 6K display) until
+            // the window closed. A new drawable size drops that pool; the
+            // size check above restores the real one before the next draw.
+            let shrink = state.overlay_size.take().is_some();
+            let renderer = state.overlay_renderer.as_mut().unwrap();
+            renderer.trim_idle_resources();
+            if shrink {
+                renderer.update_drawable_size(gpui::size(
+                    gpui::DevicePixels(1),
+                    gpui::DevicePixels(1),
+                ));
+            }
         }
         unsafe {
             let view = state.overlay_view.unwrap().as_ptr();
