@@ -957,6 +957,130 @@ mod tests {
         assert_eq!(alphas, vec![0.5]);
     }
 
+    /// Paints its child under a top edge fade, as a scroll fade wraps a list.
+    struct EdgeFadedRoot {
+        middle: Entity<Middle>,
+    }
+
+    struct EdgeFaded(crate::AnyElement);
+
+    impl IntoElement for EdgeFaded {
+        type Element = Self;
+
+        fn into_element(self) -> Self {
+            self
+        }
+    }
+
+    impl crate::Element for EdgeFaded {
+        type RequestLayoutState = ();
+        type PrepaintState = ();
+
+        fn id(&self) -> Option<crate::ElementId> {
+            None
+        }
+
+        fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+            None
+        }
+
+        fn request_layout(
+            &mut self,
+            _: Option<&crate::GlobalElementId>,
+            _: Option<&crate::InspectorElementId>,
+            window: &mut Window,
+            cx: &mut crate::App,
+        ) -> (crate::LayoutId, ()) {
+            (self.0.request_layout(window, cx), ())
+        }
+
+        fn prepaint(
+            &mut self,
+            _: Option<&crate::GlobalElementId>,
+            _: Option<&crate::InspectorElementId>,
+            _: crate::Bounds<crate::Pixels>,
+            _: &mut (),
+            window: &mut Window,
+            cx: &mut crate::App,
+        ) {
+            self.0.prepaint(window, cx);
+        }
+
+        fn paint(
+            &mut self,
+            _: Option<&crate::GlobalElementId>,
+            _: Option<&crate::InspectorElementId>,
+            bounds: crate::Bounds<crate::Pixels>,
+            _: &mut (),
+            _: &mut (),
+            window: &mut Window,
+            cx: &mut crate::App,
+        ) {
+            let fade = crate::EdgeFade {
+                bounds,
+                band: px(10.),
+                band_top: None,
+                band_bottom: None,
+                band_left: None,
+                band_right: None,
+                top: true,
+                bottom: false,
+                left: false,
+                right: false,
+            };
+            window.with_edge_fade(Some(fade), |window| self.0.paint(window, cx));
+        }
+    }
+
+    impl Render for EdgeFadedRoot {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            EdgeFaded(
+                self.middle
+                    .clone()
+                    .cached(StyleRefinement::default().w(px(100.)).h(px(20.)))
+                    .into_any_element(),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn test_spliced_view_keeps_its_ancestors_edge_fade(cx: &mut TestAppContext) {
+        let counts = Rc::new(Counts::default());
+        let spinner_counts = counts.clone();
+        let (root, cx) = cx.add_window_view(|window, cx| {
+            // As the app does: the fade is set only while the root paints.
+            window.set_root_cached(true);
+            let spinner = cx.new(|_| Spinner {
+                width: 10.,
+                selector: "SPINNER",
+                counts: spinner_counts.clone(),
+            });
+            EdgeFadedRoot {
+                middle: cx.new(|_| Middle {
+                    spinner,
+                    counts: spinner_counts,
+                }),
+            }
+        });
+        let fades = |cx: &mut crate::VisualTestContext| {
+            cx.update(|window, _| {
+                window
+                    .rendered_frame
+                    .scene
+                    .quads
+                    .iter()
+                    .map(|quad| quad.fade.band_top)
+                    .collect::<Vec<_>>()
+            })
+        };
+        let painted = fades(cx);
+        assert!(painted.iter().all(|band| *band > 0.), "{painted:?}");
+        let spinner = cx.read(|cx| root.read(cx).middle.read(cx).spinner.clone());
+        grow(&spinner, cx);
+        assert_eq!(counts.middle_renders.get(), 1, "the spinner was spliced");
+        assert_eq!(fades(cx), painted);
+    }
+
     #[gpui::test]
     fn test_request_redraw_skips_readers(cx: &mut TestAppContext) {
         let (f, cx) = open(cx, |panel, _| panel.reads_spinner = true);

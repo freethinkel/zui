@@ -707,6 +707,16 @@ impl HitboxId {
     }
 }
 
+/// What painting inherits from ancestors only while they paint, so a cached
+/// view drawn alone into its old place gets it back.
+#[derive(Clone)]
+pub(crate) struct PaintContext {
+    content_mask: ContentMask<Pixels>,
+    opacity: f32,
+    edge_fade: Option<EdgeFade>,
+    rounded_clip: Option<(Bounds<Pixels>, Pixels)>,
+}
+
 /// A scoped vertical edge fade (see [`Window::with_edge_fade`]): primitives
 /// painted inside the scope get their opacity multiplied by a ramp that runs
 /// from 0 at an active edge of `bounds` to 1 a `band` further in. Built for
@@ -951,8 +961,7 @@ pub(crate) struct CachedViewRecord {
     image_cache_stack: Vec<AnyImageCache>,
     /// Ancestors can clip and fade only while painting (a div's opacity), so
     /// what painting needs is taken when the view is painted.
-    paint_content_mask: ContentMask<Pixels>,
-    opacity: f32,
+    paint_context: PaintContext,
     prepaint: Range<PrepaintStateIndex>,
     paint: Option<Range<PaintIndex>>,
     /// Every entity its subtree accessed when it was last rendered.
@@ -3591,8 +3600,7 @@ impl Window {
                 text_style_stack: record.text_style_stack.clone(),
                 rem_size: record.rem_size,
                 image_cache_stack: record.image_cache_stack.clone(),
-                paint_content_mask: record.paint_content_mask.clone(),
-                opacity: record.opacity,
+                paint_context: record.paint_context.clone(),
                 prepaint: start..end,
                 paint: None,
                 accessed,
@@ -3681,8 +3689,12 @@ impl Window {
             rem_size: self.rem_size(),
             image_cache_stack: self.image_cache_stack.clone(),
             // Set when it's painted.
-            paint_content_mask: self.content_mask(),
-            opacity: 1.0,
+            paint_context: PaintContext {
+                content_mask: self.content_mask(),
+                opacity: 1.0,
+                edge_fade: None,
+                rounded_clip: None,
+            },
             prepaint,
             paint: None,
             accessed: context.accessed,
@@ -3697,20 +3709,24 @@ impl Window {
         &mut self,
         entity: EntityId,
         paint: Range<PaintIndex>,
-        context: Option<(ContentMask<Pixels>, f32)>,
+        context: Option<PaintContext>,
     ) {
         if let Some(record) = self.next_frame.cached_views.get_mut(entity) {
             record.paint = Some(paint);
-            if let Some((content_mask, opacity)) = context {
-                record.paint_content_mask = content_mask;
-                record.opacity = opacity;
+            if let Some(context) = context {
+                record.paint_context = context;
             }
         }
     }
 
-    /// The clip and opacity painting is under right now.
-    pub(crate) fn paint_context(&self) -> (ContentMask<Pixels>, f32) {
-        (self.content_mask(), self.element_opacity)
+    /// The clip, opacity and fades painting is under right now.
+    pub(crate) fn paint_context(&self) -> PaintContext {
+        PaintContext {
+            content_mask: self.content_mask(),
+            opacity: self.element_opacity,
+            edge_fade: self.edge_fade,
+            rounded_clip: self.rounded_clip,
+        }
     }
 
     fn previous_cached_view(&self, entity: EntityId) -> Option<&CachedViewRecord> {
@@ -3857,17 +3873,21 @@ impl Window {
             mem::replace(&mut self.text_style_stack, record.text_style_stack.clone());
         let content_mask_stack = mem::replace(
             &mut self.content_mask_stack,
-            vec![record.paint_content_mask.clone()],
+            vec![record.paint_context.content_mask.clone()],
         );
         let image_cache_stack =
             mem::replace(&mut self.image_cache_stack, record.image_cache_stack.clone());
-        let opacity = mem::replace(&mut self.element_opacity, record.opacity);
+        let opacity = mem::replace(&mut self.element_opacity, record.paint_context.opacity);
+        let edge_fade = mem::replace(&mut self.edge_fade, record.paint_context.edge_fade);
+        let rounded_clip = mem::replace(&mut self.rounded_clip, record.paint_context.rounded_clip);
 
         self.next_frame.dispatch_tree.set_active_node(node);
         self.with_rem_size(Some(rem_size), |window| {
             window.with_rendered_view(entity, |window| element.paint(window, cx))
         });
 
+        self.rounded_clip = rounded_clip;
+        self.edge_fade = edge_fade;
         self.element_opacity = opacity;
         self.image_cache_stack = image_cache_stack;
         self.content_mask_stack = content_mask_stack;
