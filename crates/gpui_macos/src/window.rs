@@ -2833,19 +2833,41 @@ extern "C" fn handle_view_event(this: &Object, _: Sel, native_event: id) {
 
 extern "C" fn window_did_change_occlusion_state(this: &Object, _: Sel, _: id) {
     let window_state = unsafe { get_window_state(this) };
-    let lock = &mut *window_state.lock();
-    unsafe {
-        if lock
-            .native_window
+    let mut lock = window_state.lock();
+    let visible = unsafe {
+        lock.native_window
             .occlusionState()
             .contains(NSWindowOcclusionState::NSWindowOcclusionStateVisible)
-        {
-            lock.move_traffic_light();
-            lock.start_display_link();
-        } else {
-            lock.stop_display_link();
+    };
+    if !visible {
+        lock.stop_display_link();
+        // Hidden, minimized or fully covered, the layer kept its three
+        // window-sized drawables (~56 MB each on a 6K display). A new drawable
+        // size drops that pool, as the hidden overlay does.
+        let tiny = gpui::size(gpui::DevicePixels(1), gpui::DevicePixels(1));
+        lock.renderer.update_drawable_size(tiny);
+        if lock.overlay_size.take().is_some() {
+            lock.overlay_renderer.as_mut().unwrap().update_drawable_size(tiny);
         }
+        return;
     }
+    lock.move_traffic_light();
+    let drawable_size = lock.content_size().to_device_pixels(lock.scale_factor());
+    lock.renderer.update_drawable_size(drawable_size);
+    // Present the last frame at full size before the window shows again;
+    // the 1x1 drawable must never reach the screen.
+    if let Some(mut callback) = lock.request_frame_callback.take() {
+        lock.set_presents_with_transaction(true);
+        drop(lock);
+        callback(gpui::RequestFrameOptions {
+            require_presentation: true,
+            force_render: false,
+        });
+        lock = window_state.lock();
+        lock.request_frame_callback = Some(callback);
+        lock.set_presents_with_transaction(false);
+    }
+    lock.start_display_link();
 }
 
 extern "C" fn window_did_resize(this: &Object, _: Sel, _: id) {
