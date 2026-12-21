@@ -23,8 +23,19 @@ impl MetalAtlas {
         }))
     }
 
-    pub(crate) fn metal_texture(&self, id: AtlasTextureId) -> metal::Texture {
-        self.0.lock().texture(id).metal_texture.clone()
+    /// None for a texture freed after the scene holding its id was painted.
+    pub(crate) fn metal_texture(&self, id: AtlasTextureId) -> Option<metal::Texture> {
+        let lock = self.0.lock();
+        let textures = match id.kind {
+            AtlasTextureKind::Monochrome => &lock.monochrome_textures,
+            AtlasTextureKind::Polychrome => &lock.polychrome_textures,
+            AtlasTextureKind::Subpixel => unreachable!(),
+        };
+        textures
+            .textures
+            .get(id.index as usize)?
+            .as_ref()
+            .map(|texture| texture.metal_texture.0.clone())
     }
 
     /// (live texture count, total texture bytes) — for COMET_GPU_STATS.
@@ -100,14 +111,19 @@ impl PlatformAtlas for MetalAtlas {
             return;
         };
 
-        // Keep the texture in its slot even when it becomes unreferenced: the
-        // last-painted scene may still hold this texture's id until the next
-        // repaint, and the renderer must be able to resolve it. Its tile space
-        // is fully deallocated, so `allocate` reuses the texture in place.
-        if let Some(mut texture) = texture_slot.take() {
+        // A texture whose last tile is gone is freed: images get textures
+        // sized to themselves, and kept empty they piled up (~50 MB after a
+        // day). The last-painted scene may still hold this id until the next
+        // repaint, so the slot stays empty rather than going to the free
+        // list: a stale id resolves to nothing (the renderer skips it), never
+        // to another image's texture.
+        // ponytail: slots are never reused, one empty Option per freed texture.
+        if let Some(texture) = texture_slot.as_mut() {
             texture.allocator.deallocate(tile.tile_id.into());
             texture.decrement_ref_count();
-            *texture_slot = Some(texture);
+            if texture.live_atlas_keys == 0 {
+                *texture_slot = None;
+            }
         }
     }
 }
@@ -345,15 +361,14 @@ mod tests {
         // Remove B: texture still has C.
         atlas.remove(&key_b);
 
-        // Remove C: texture becomes unreferenced but stays in its slot, so
-        // ids already handed out to painted scenes keep resolving.
+        // Remove C: the texture is unreferenced and freed.
         atlas.remove(&key_c);
+        assert!(atlas.metal_texture(tile_c.texture_id).is_none());
 
-        // Re-inserting A must return a tile whose texture resolves.
+        // Re-inserting A gets a new texture, not the freed slot.
         let tile_a2 = insert_tile(&atlas, &key_a, small);
-
-        // The texture must actually exist — this would panic before the fix.
-        let _texture = atlas.metal_texture(tile_a2.texture_id);
+        assert_ne!(tile_a2.texture_id, tile_a.texture_id);
+        assert!(atlas.metal_texture(tile_a2.texture_id).is_some());
     }
 
     #[test]
@@ -409,7 +424,8 @@ mod tests {
         atlas.remove(&key);
 
         // A scene painted before the removal still holds this texture id at
-        // draw time; resolving it must not panic.
-        let _texture = atlas.metal_texture(tile.texture_id);
+        // draw time; resolving it must not panic, and the memory is gone.
+        assert!(atlas.metal_texture(tile.texture_id).is_none());
+        assert_eq!(atlas.texture_stats(), (0, 0));
     }
 }
