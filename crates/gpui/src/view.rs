@@ -491,6 +491,7 @@ impl<V: View> Element for ViewElement<V> {
             window.with_rendered_view(entity_id, |window| {
                 let caching_disabled = window.is_inspector_picking(cx);
                 if self.cached_style.is_some() && !caching_disabled {
+                    let paint_context = window.paint_context();
                     let paint_start = window.paint_index();
                     if let Some(element) = element {
                         element.paint(window, cx);
@@ -501,7 +502,11 @@ impl<V: View> Element for ViewElement<V> {
                         window.reuse_paint(previous, previous_nodes, cx);
                     }
                     let paint_end = window.paint_index();
-                    window.record_cached_view_paint(entity_id, paint_start..paint_end);
+                    window.record_cached_view_paint(
+                        entity_id,
+                        paint_start..paint_end,
+                        Some(paint_context),
+                    );
                 } else {
                     element.as_mut().unwrap().paint(window, cx);
                 }
@@ -559,6 +564,7 @@ mod tests {
             let selector = self.selector;
             div()
                 .id("spinner")
+                .bg(crate::red())
                 .debug_selector(move || selector.into())
                 .w(px(self.width))
                 .h(px(20.))
@@ -900,6 +906,55 @@ mod tests {
             window.rendered_frame.cached_views.is_spliceable(spinner)
         });
         assert!(spliceable, "the rolled-back attempt left no duplicate record");
+    }
+
+    /// A spinner in a cached view, faded by a div above them: a div's opacity
+    /// applies only while painting.
+    struct FadedRoot {
+        middle: Entity<Middle>,
+    }
+
+    impl Render for FadedRoot {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().opacity(0.5).child(
+                self.middle
+                    .clone()
+                    .cached(StyleRefinement::default().w(px(100.)).h(px(20.))),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn test_spliced_view_keeps_its_ancestors_opacity(cx: &mut TestAppContext) {
+        let counts = Rc::new(Counts::default());
+        let spinner_counts = counts.clone();
+        let (root, cx) = cx.add_window_view(|_, cx| {
+            let spinner = cx.new(|_| Spinner {
+                width: 10.,
+                selector: "SPINNER",
+                counts: spinner_counts.clone(),
+            });
+            FadedRoot {
+                middle: cx.new(|_| Middle {
+                    spinner,
+                    counts: spinner_counts,
+                }),
+            }
+        });
+        let spinner = cx.read(|cx| root.read(cx).middle.read(cx).spinner.clone());
+        grow(&spinner, cx);
+        assert_eq!(counts.middle_renders.get(), 1, "the spinner was spliced");
+
+        let alphas = cx.update(|window, _| {
+            window
+                .rendered_frame
+                .scene
+                .quads
+                .iter()
+                .map(|quad| quad.background.solid.a)
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(alphas, vec![0.5]);
     }
 
     #[gpui::test]

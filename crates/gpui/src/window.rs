@@ -948,8 +948,11 @@ pub(crate) struct CachedViewRecord {
     content_mask: ContentMask<Pixels>,
     text_style_stack: Vec<TextStyleRefinement>,
     rem_size: Pixels,
-    opacity: f32,
     image_cache_stack: Vec<AnyImageCache>,
+    /// Ancestors can clip and fade only while painting (a div's opacity), so
+    /// what painting needs is taken when the view is painted.
+    paint_content_mask: ContentMask<Pixels>,
+    opacity: f32,
     prepaint: Range<PrepaintStateIndex>,
     paint: Option<Range<PaintIndex>>,
     /// Every entity its subtree accessed when it was last rendered.
@@ -3587,8 +3590,9 @@ impl Window {
                 content_mask: record.content_mask.clone(),
                 text_style_stack: record.text_style_stack.clone(),
                 rem_size: record.rem_size,
-                opacity: record.opacity,
                 image_cache_stack: record.image_cache_stack.clone(),
+                paint_content_mask: record.paint_content_mask.clone(),
+                opacity: record.opacity,
                 prepaint: start..end,
                 paint: None,
                 accessed,
@@ -3619,7 +3623,6 @@ impl Window {
             mem::replace(&mut self.content_mask_stack, vec![record.content_mask.clone()]);
         let image_cache_stack =
             mem::replace(&mut self.image_cache_stack, record.image_cache_stack.clone());
-        let opacity = mem::replace(&mut self.element_opacity, record.opacity);
 
         let entity = view.entity_id();
         let (element, accessed, reads) = self.with_rem_size(Some(rem_size), |window| {
@@ -3630,7 +3633,6 @@ impl Window {
             })
         });
 
-        self.element_opacity = opacity;
         self.image_cache_stack = image_cache_stack;
         self.content_mask_stack = content_mask_stack;
         self.text_style_stack = text_style_stack;
@@ -3677,8 +3679,10 @@ impl Window {
             content_mask: self.content_mask(),
             text_style_stack: self.text_style_stack.clone(),
             rem_size: self.rem_size(),
-            opacity: self.element_opacity,
             image_cache_stack: self.image_cache_stack.clone(),
+            // Set when it's painted.
+            paint_content_mask: self.content_mask(),
+            opacity: 1.0,
             prepaint,
             paint: None,
             accessed: context.accessed,
@@ -3687,11 +3691,26 @@ impl Window {
         self.next_frame.cached_views.push(entity, record);
     }
 
-    /// Note where a cached view's paint output landed in the next frame.
-    pub(crate) fn record_cached_view_paint(&mut self, entity: EntityId, paint: Range<PaintIndex>) {
+    /// Note where a cached view's paint output landed in the next frame, and,
+    /// when it was painted from its element, the clip and opacity it had.
+    pub(crate) fn record_cached_view_paint(
+        &mut self,
+        entity: EntityId,
+        paint: Range<PaintIndex>,
+        context: Option<(ContentMask<Pixels>, f32)>,
+    ) {
         if let Some(record) = self.next_frame.cached_views.get_mut(entity) {
             record.paint = Some(paint);
+            if let Some((content_mask, opacity)) = context {
+                record.paint_content_mask = content_mask;
+                record.opacity = opacity;
+            }
         }
+    }
+
+    /// The clip and opacity painting is under right now.
+    pub(crate) fn paint_context(&self) -> (ContentMask<Pixels>, f32) {
+        (self.content_mask(), self.element_opacity)
     }
 
     fn previous_cached_view(&self, entity: EntityId) -> Option<&CachedViewRecord> {
@@ -3819,7 +3838,8 @@ impl Window {
                 self.reuse_paint(previous.clone(), previous_nodes, cx);
             }
             let end = self.paint_index();
-            self.record_cached_view_paint(entity, start..end);
+            // Its clip and opacity carry over from last frame with the record.
+            self.record_cached_view_paint(entity, start..end, None);
             cursor = previous.end;
         }
         self.copy_paint(cursor..range.end);
@@ -3835,8 +3855,10 @@ impl Window {
             mem::replace(&mut self.element_id_stack, record.global_id.0.iter().cloned().collect());
         let text_style_stack =
             mem::replace(&mut self.text_style_stack, record.text_style_stack.clone());
-        let content_mask_stack =
-            mem::replace(&mut self.content_mask_stack, vec![record.content_mask.clone()]);
+        let content_mask_stack = mem::replace(
+            &mut self.content_mask_stack,
+            vec![record.paint_content_mask.clone()],
+        );
         let image_cache_stack =
             mem::replace(&mut self.image_cache_stack, record.image_cache_stack.clone());
         let opacity = mem::replace(&mut self.element_opacity, record.opacity);
