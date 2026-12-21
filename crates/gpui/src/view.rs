@@ -796,6 +796,112 @@ mod tests {
         assert_eq!(f.counts.after_clicks.get(), 1);
     }
 
+    /// Draws a cached spinner in a transaction it rolls back, then again, as
+    /// a list does when it scrolls to an autoscroll request.
+    struct RolledBack {
+        spinner: Entity<Spinner>,
+    }
+
+    impl IntoElement for RolledBack {
+        type Element = Self;
+
+        fn into_element(self) -> Self {
+            self
+        }
+    }
+
+    impl crate::Element for RolledBack {
+        type RequestLayoutState = ();
+        type PrepaintState = Option<crate::AnyElement>;
+
+        fn id(&self) -> Option<crate::ElementId> {
+            None
+        }
+
+        fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+            None
+        }
+
+        fn request_layout(
+            &mut self,
+            _: Option<&crate::GlobalElementId>,
+            _: Option<&crate::InspectorElementId>,
+            window: &mut Window,
+            cx: &mut crate::App,
+        ) -> (crate::LayoutId, ()) {
+            let mut style = crate::Style::default();
+            style.size.width = px(100.).into();
+            style.size.height = px(20.).into();
+            (window.request_layout(style, None, cx), ())
+        }
+
+        fn prepaint(
+            &mut self,
+            _: Option<&crate::GlobalElementId>,
+            _: Option<&crate::InspectorElementId>,
+            bounds: crate::Bounds<crate::Pixels>,
+            _: &mut (),
+            window: &mut Window,
+            cx: &mut crate::App,
+        ) -> Option<crate::AnyElement> {
+            let draw = |window: &mut Window, cx: &mut crate::App| {
+                let mut child = self
+                    .spinner
+                    .clone()
+                    .cached(StyleRefinement::default().w(px(100.)).h(px(20.)))
+                    .into_any_element();
+                child.prepaint_as_root(bounds.origin, bounds.size.into(), window, cx);
+                child
+            };
+            let _ = window.transact(|window| {
+                draw(window, cx);
+                Err::<(), ()>(())
+            });
+            Some(draw(window, cx))
+        }
+
+        fn paint(
+            &mut self,
+            _: Option<&crate::GlobalElementId>,
+            _: Option<&crate::InspectorElementId>,
+            _: crate::Bounds<crate::Pixels>,
+            _: &mut (),
+            child: &mut Option<crate::AnyElement>,
+            window: &mut Window,
+            cx: &mut crate::App,
+        ) {
+            child.as_mut().unwrap().paint(window, cx);
+        }
+    }
+
+    struct RollbackRoot {
+        spinner: Entity<Spinner>,
+    }
+
+    impl Render for RollbackRoot {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(RolledBack {
+                spinner: self.spinner.clone(),
+            })
+        }
+    }
+
+    #[gpui::test]
+    fn test_rolled_back_cached_view_stays_spliceable(cx: &mut TestAppContext) {
+        let (root, cx) = cx.add_window_view(|_, cx| RollbackRoot {
+            spinner: cx.new(|_| Spinner {
+                width: 10.,
+                selector: "SPINNER",
+                counts: Rc::default(),
+            }),
+        });
+        let spinner = cx.read(|cx| root.read(cx).spinner.entity_id());
+        let spliceable = cx.update(|window, _| {
+            window.rendered_frame.cached_views.is_spliceable(spinner)
+        });
+        assert!(spliceable, "the rolled-back attempt left no duplicate record");
+    }
+
     #[gpui::test]
     fn test_request_redraw_skips_readers(cx: &mut TestAppContext) {
         let (f, cx) = open(cx, |panel, _| panel.reads_spinner = true);

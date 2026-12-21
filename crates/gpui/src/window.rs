@@ -993,6 +993,26 @@ impl CachedViews {
             .or_insert(Some(ix));
     }
 
+    /// Drop the records from `len` on, returning their views.
+    fn truncate(&mut self, len: usize) -> SmallVec<[EntityId; 4]> {
+        if len >= self.records.len() {
+            return SmallVec::new();
+        }
+        let removed = self.records[len..]
+            .iter()
+            .map(|record| record.view.entity_id())
+            .collect();
+        self.records.truncate(len);
+        self.by_view.clear();
+        for (ix, record) in self.records.iter().enumerate() {
+            self.by_view
+                .entry(record.view.entity_id())
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(ix));
+        }
+        removed
+    }
+
     fn get_mut(&mut self, entity: EntityId) -> Option<&mut CachedViewRecord> {
         let ix = (*self.by_view.get(&entity)?)?;
         Some(&mut self.records[ix])
@@ -4032,8 +4052,15 @@ impl Window {
     pub fn transact<T, U>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, U>) -> Result<T, U> {
         self.invalidator.debug_assert_prepaint();
         let index = self.prepaint_index();
+        let cached_views = self.next_frame.cached_views.records.len();
         let result = f(self);
         if result.is_err() {
+            // The views drawn in the attempt are gone with its output; a
+            // record left behind would point the next frame's reuse at
+            // whatever the retry drew there.
+            for entity in self.next_frame.cached_views.truncate(cached_views) {
+                self.spliced_elements.remove(&entity);
+            }
             self.next_frame.hitboxes.truncate(index.hitboxes_index);
             self.next_frame
                 .tooltip_requests
