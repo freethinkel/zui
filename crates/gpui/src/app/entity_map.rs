@@ -56,6 +56,9 @@ impl Display for EntityId {
 pub(crate) struct EntityMap {
     entities: SecondaryMap<EntityId, Box<dyn Any>>,
     pub accessed_entities: RefCell<FxHashSet<EntityId>>,
+    /// Entities read (not updated) since the innermost cached view began
+    /// rendering: what that view's own render depends on.
+    pub read_entities: RefCell<FxHashSet<EntityId>>,
     ref_counts: Arc<RwLock<EntityRefCounts>>,
 }
 
@@ -72,6 +75,7 @@ impl EntityMap {
         Self {
             entities: SecondaryMap::new(),
             accessed_entities: RefCell::new(FxHashSet::default()),
+            read_entities: RefCell::new(FxHashSet::default()),
             ref_counts: Arc::new(RwLock::new(EntityRefCounts {
                 counts: SlotMap::with_key(),
                 dropped_entity_ids: Vec::new(),
@@ -157,6 +161,7 @@ impl EntityMap {
         self.assert_valid_context(entity);
         let mut accessed_entities = self.accessed_entities.borrow_mut();
         accessed_entities.insert(entity.entity_id);
+        self.read_entities.borrow_mut().insert(entity.entity_id);
 
         self.entities
             .get(entity.entity_id)
@@ -179,6 +184,7 @@ impl EntityMap {
 
     pub fn clear_accessed(&mut self) {
         self.accessed_entities.get_mut().clear();
+        self.read_entities.get_mut().clear();
     }
 
     pub fn take_dropped(&mut self) -> Vec<(EntityId, Box<dyn Any>)> {

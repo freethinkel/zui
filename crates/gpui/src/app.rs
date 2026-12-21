@@ -1061,22 +1061,6 @@ impl App {
         })
     }
 
-    pub(crate) fn detect_accessed_entities<R>(
-        &mut self,
-        callback: impl FnOnce(&mut App) -> R,
-    ) -> (R, FxHashSet<EntityId>) {
-        let accessed_entities_start = self.entities.accessed_entities.get_mut().clone();
-        let result = callback(self);
-        let entities_accessed_in_callback = self
-            .entities
-            .accessed_entities
-            .get_mut()
-            .difference(&accessed_entities_start)
-            .copied()
-            .collect::<FxHashSet<EntityId>>();
-        (result, entities_accessed_in_callback)
-    }
-
     pub(crate) fn record_entities_accessed(
         &mut self,
         window_handle: AnyWindowHandle,
@@ -2553,6 +2537,23 @@ impl App {
 
         self.window_invalidators_by_entity
             .insert(entity_id, window_invalidators);
+    }
+
+    /// Redraw a view in the windows showing it, without telling its observers
+    /// or the views that read it: for animation ticks, which change no state.
+    pub fn request_redraw(&mut self, view: EntityId) {
+        let Some(window_invalidators) = self.window_invalidators_by_entity.get(&view) else {
+            return;
+        };
+        for (window_id, invalidator) in window_invalidators {
+            if self
+                .tracked_entities
+                .get(window_id)
+                .is_some_and(|set| set.contains(&view))
+            {
+                invalidator.redraw_view(view);
+            }
+        }
     }
 
     /// Returns the name for this [`App`].

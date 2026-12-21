@@ -4,7 +4,7 @@ use crate::{
     Action, AnyDrag, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Arena, Asset,
     AsyncWindowContext, AvailableSpace, BackdropBlur, Background, BorderStyle, Bounds, BoxShadow,
     Capslock, Context, Corners, CursorHideMode, CursorStyle, Decorations, DevicePixels,
-    DispatchActionListener, DispatchNodeId, DispatchTree, DisplayId, Edges, Effect, Entity,
+    DispatchActionListener, DispatchNodeId, DispatchTree, DisplayId, ReusedSubtree, Edges, Effect, Entity,
     EntityId, EventEmitter, FileDropEvent, FontId, Global, GlobalElementId, GlyphId, GpuSpecs,
     Hsla, InputHandler, IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent, Keystroke,
     KeystrokeEvent, LayoutId, LineLayoutIndex, Modifiers, ModifiersChangedEvent, MonochromeSprite,
@@ -118,6 +118,8 @@ struct WindowInvalidatorInner {
     pub dirty: bool,
     pub draw_phase: DrawPhase,
     pub dirty_views: FxHashSet<EntityId>,
+    /// Views to redraw whose dependents needn't be: see [`App::request_redraw`].
+    pub redraw_views: FxHashSet<EntityId>,
     pub update_count: usize,
     pub frame_dirty: FrameDirtyAccumulator,
     frame_requester: Option<Rc<dyn Fn()>>,
@@ -145,6 +147,7 @@ impl WindowInvalidator {
                 dirty: true,
                 draw_phase: DrawPhase::None,
                 dirty_views: FxHashSet::default(),
+                redraw_views: FxHashSet::default(),
                 update_count: 0,
                 frame_dirty: FrameDirtyAccumulator::default(),
                 frame_requester: None,
@@ -167,6 +170,24 @@ impl WindowInvalidator {
         } else {
             false
         }
+    }
+
+    /// Mark a view for redraw without notifying anything that depends on it.
+    pub fn redraw_view(&self, view: EntityId) {
+        let mut inner = self.inner.borrow_mut();
+        inner.update_count += 1;
+        inner.redraw_views.insert(view);
+        if inner.draw_phase == DrawPhase::None {
+            Self::record_frame_dirty(&mut inner);
+            inner.dirty = true;
+            if let Some(request) = &inner.frame_requester {
+                request();
+            }
+        }
+    }
+
+    pub fn take_redraw_views(&self) -> FxHashSet<EntityId> {
+        mem::take(&mut self.inner.borrow_mut().redraw_views)
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -875,6 +896,8 @@ pub(crate) struct DeferredDraw {
     current_view: EntityId,
     priority: usize,
     parent_node: DispatchNodeId,
+    /// For a draw reused from the previous frame, its dispatch nodes there.
+    previous_nodes: Range<usize>,
     element_id_stack: SmallVec<[ElementId; 32]>,
     text_style_stack: Vec<TextStyleRefinement>,
     content_mask: Option<ContentMask<Pixels>>,
@@ -909,6 +932,148 @@ pub(crate) struct Frame {
     #[cfg(any(feature = "inspector", debug_assertions))]
     pub(crate) inspector_hitboxes: FxHashMap<HitboxId, crate::InspectorElementId>,
     pub(crate) tab_stops: TabStopMap,
+    pub(crate) cached_views: CachedViews,
+}
+
+/// A cached view drawn in a frame: where its output sits in the frame's lists,
+/// and what it takes to draw it again in place. When only this view is dirty,
+/// an ancestor that reuses its output copies around this range and draws this
+/// view afresh into the gap, so the ancestor doesn't re-render.
+pub(crate) struct CachedViewRecord {
+    view: AnyView,
+    global_id: GlobalElementId,
+    /// The view element's own dispatch node; its content hangs from it.
+    node: DispatchNodeId,
+    bounds: Bounds<Pixels>,
+    content_mask: ContentMask<Pixels>,
+    text_style_stack: Vec<TextStyleRefinement>,
+    rem_size: Pixels,
+    opacity: f32,
+    image_cache_stack: Vec<AnyImageCache>,
+    prepaint: Range<PrepaintStateIndex>,
+    paint: Option<Range<PaintIndex>>,
+    /// Every entity its subtree accessed when it was last rendered.
+    accessed: Rc<FxHashSet<EntityId>>,
+    /// Entities its own render read, excluding nested cached views: notifying
+    /// one of them dirties this view.
+    reads: Rc<FxHashSet<EntityId>>,
+}
+
+/// The context a cached view is rendered in, captured at its prepaint.
+pub(crate) struct CachedViewContext {
+    pub(crate) view: AnyView,
+    pub(crate) global_id: GlobalElementId,
+    pub(crate) bounds: Bounds<Pixels>,
+    pub(crate) accessed: Rc<FxHashSet<EntityId>>,
+    pub(crate) reads: Rc<FxHashSet<EntityId>>,
+}
+
+#[derive(Default)]
+pub(crate) struct CachedViews {
+    records: Vec<CachedViewRecord>,
+    /// Record index by view; `None` when the view was drawn more than once.
+    by_view: FxHashMap<EntityId, Option<usize>>,
+    /// Spliceable records ordered by where their prepaint output starts.
+    order: Vec<usize>,
+}
+
+impl CachedViews {
+    fn clear(&mut self) {
+        self.records.clear();
+        self.by_view.clear();
+        self.order.clear();
+    }
+
+    fn push(&mut self, entity: EntityId, record: CachedViewRecord) {
+        let ix = self.records.len();
+        self.records.push(record);
+        self.by_view
+            .entry(entity)
+            .and_modify(|slot| *slot = None)
+            .or_insert(Some(ix));
+    }
+
+    fn get_mut(&mut self, entity: EntityId) -> Option<&mut CachedViewRecord> {
+        let ix = (*self.by_view.get(&entity)?)?;
+        Some(&mut self.records[ix])
+    }
+
+    /// Whether `entity` can be drawn afresh inside a reused ancestor.
+    pub(crate) fn is_spliceable(&self, entity: EntityId) -> bool {
+        self.by_view
+            .get(&entity)
+            .copied()
+            .flatten()
+            .is_some_and(|ix| self.records[ix].paint.is_some())
+    }
+
+    fn finish(&mut self) {
+        let records = &self.records;
+        self.order = self
+            .by_view
+            .values()
+            .filter_map(|ix| *ix)
+            .filter(|ix| records[*ix].paint.is_some())
+            .collect();
+        // A view's own dispatch node sits just before its range, inside its
+        // parent's, so nested ranges start strictly later.
+        self.order
+            .sort_by_key(|ix| records[*ix].prepaint.start.dispatch_tree_index);
+    }
+
+    fn dispatch_range(&self, ix: usize) -> Range<usize> {
+        let prepaint = &self.records[ix].prepaint;
+        prepaint.start.dispatch_tree_index..prepaint.end.dispatch_tree_index
+    }
+
+    /// Records whose dispatch nodes lie inside `within`, outermost only, in
+    /// the order they were drawn.
+    fn top_level_within(&self, within: Range<usize>) -> SmallVec<[usize; 8]> {
+        let first = self
+            .order
+            .partition_point(|ix| self.dispatch_range(*ix).start <= within.start);
+        let mut found = SmallVec::new();
+        let mut covered = within.start;
+        for &ix in &self.order[first..] {
+            let range = self.dispatch_range(ix);
+            if range.start >= within.end {
+                break;
+            }
+            if range.start >= covered && range.end <= within.end {
+                covered = range.end;
+                found.push(ix);
+            }
+        }
+        found
+    }
+
+    /// Like [`Self::top_level_within`], ordered by paint output, keeping
+    /// those inside the reused paint range.
+    fn top_level_painted_within(
+        &self,
+        within: Range<usize>,
+        range: &Range<PaintIndex>,
+    ) -> SmallVec<[usize; 8]> {
+        let (start, end) = (range.start.position(), range.end.position());
+        let mut found = self.top_level_within(within);
+        found.retain(|ix| {
+            let paint = self.records[*ix].paint.as_ref().unwrap();
+            paint.start.position() >= start && paint.end.position() <= end
+        });
+        found.sort_by_key(|ix| {
+            let paint = self.records[*ix].paint.as_ref().unwrap();
+            (paint.start.position(), paint.end.position())
+        });
+        found
+    }
+
+    /// Cached views whose own render read `entity`.
+    fn readers_of(&self, entity: EntityId) -> impl Iterator<Item = EntityId> + '_ {
+        self.records
+            .iter()
+            .filter(move |record| record.reads.contains(&entity))
+            .map(|record| record.view.entity_id())
+    }
 }
 
 #[derive(Clone, Default)]
@@ -931,6 +1096,21 @@ pub(crate) struct PaintIndex {
     accessed_element_states_index: usize,
     tab_handle_index: usize,
     line_layout_index: LineLayoutIndex,
+}
+
+impl PaintIndex {
+    /// Paint output only grows, so for ranges that nest this orders and
+    /// contains them like their indices do, one by one.
+    fn position(&self) -> usize {
+        self.scene_index
+            + self.presentation_callbacks_index
+            + self.mouse_listeners_index
+            + self.input_handlers_index
+            + self.cursor_styles_index
+            + self.accessed_element_states_index
+            + self.tab_handle_index
+            + self.line_layout_index.position()
+    }
 }
 
 impl Frame {
@@ -962,6 +1142,7 @@ impl Frame {
             #[cfg(any(feature = "inspector", debug_assertions))]
             inspector_hitboxes: FxHashMap::default(),
             tab_stops: TabStopMap::default(),
+            cached_views: CachedViews::default(),
         }
     }
 
@@ -981,6 +1162,7 @@ impl Frame {
         self.window_control_hitboxes.clear();
         self.deferred_draws.clear();
         self.tab_stops.clear();
+        self.cached_views.clear();
         self.focus = None;
 
         #[cfg(any(test, feature = "test-support"))]
@@ -1050,6 +1232,7 @@ impl Frame {
         }
 
         self.scene.finish();
+        self.cached_views.finish();
     }
 }
 
@@ -1119,6 +1302,10 @@ pub struct Window {
     input_latency_tracker: InputLatencyTracker,
     last_input_modality: InputModality,
     pub(crate) refreshing: bool,
+    /// Dirty cached views drawn afresh inside a reused ancestor during
+    /// prepaint, waiting for that ancestor's paint to reach them.
+    spliced_elements: FxHashMap<EntityId, AnyElement>,
+    root_cached: bool,
     pub(crate) activation_observers: SubscriberSet<(), AnyObserver>,
     pub(crate) focus: Option<FocusId>,
     focus_enabled: bool,
@@ -1838,6 +2025,8 @@ impl Window {
             input_latency_tracker: InputLatencyTracker::new()?,
             last_input_modality: InputModality::Mouse,
             refreshing: false,
+            spliced_elements: FxHashMap::default(),
+            root_cached: false,
             activation_observers: SubscriberSet::new(),
             focus: None,
             focus_enabled: true,
@@ -1901,14 +2090,19 @@ impl ContentMask<Pixels> {
 
 impl Window {
     fn mark_view_dirty(&mut self, view_id: EntityId) {
-        // Mark ancestor views as dirty. If already in the `dirty_views` set, then all its ancestors
-        // should already be dirty.
+        // Mark ancestor views as dirty, up to the nearest cached view that can
+        // be drawn afresh inside its reused ancestors. If already in the
+        // `dirty_views` set, then those ancestors are already dirty.
+        let splicing = !self.a11y.is_active();
         for view_id in self
             .rendered_frame
             .dispatch_tree
             .view_path_reversed(view_id)
         {
             if !self.dirty_views.insert(view_id) {
+                break;
+            }
+            if splicing && self.rendered_frame.cached_views.is_spliceable(view_id) {
                 break;
             }
         }
@@ -1982,6 +2176,16 @@ impl Window {
             self.refreshing = true;
             self.invalidator.set_dirty(true);
         }
+    }
+
+    /// Cache the root view like any cached view, filling the window: it then
+    /// renders only when notified, when an entity its render read is notified,
+    /// or on [`Window::refresh`], instead of on every frame. Off by default,
+    /// because a root that reads state without being notified of its changes
+    /// relies on rendering with every frame.
+    pub fn set_root_cached(&mut self, cached: bool) {
+        self.root_cached = cached;
+        self.refresh();
     }
 
     /// Close this window.
@@ -2802,6 +3006,8 @@ impl Window {
         if !cx.mode.skip_drawing() {
             self.draw_roots(cx);
         }
+        debug_assert!(self.spliced_elements.is_empty());
+        self.spliced_elements.clear();
         self.dirty_views.clear();
         self.next_frame.window_active = self.active.get();
 
@@ -2909,8 +3115,22 @@ impl Window {
         let mut views = self.invalidator.take_views();
         for entity in views.drain() {
             self.mark_view_dirty(entity);
+            // An ancestor no longer re-renders with its dirty descendants, so
+            // a cached view that read this entity has to be dirtied by name.
+            let readers = self
+                .rendered_frame
+                .cached_views
+                .readers_of(entity)
+                .filter(|reader| *reader != entity)
+                .collect::<SmallVec<[EntityId; 4]>>();
+            for reader in readers {
+                self.mark_view_dirty(reader);
+            }
         }
         self.invalidator.replace_views(views);
+        for view in self.invalidator.take_redraw_views() {
+            self.mark_view_dirty(view);
+        }
     }
 
     /// Enable native-child compositing beneath deferred GPUI overlays.
@@ -2999,7 +3219,13 @@ impl Window {
         // stretches to fill the viewport unless explicitly sized, window roots
         // fill the window when their size is `auto`.
         let scale_factor = self.scale_factor();
-        let mut root_element = self.root.as_ref().unwrap().clone().into_any_element();
+        let root = self.root.as_ref().unwrap().clone();
+        let mut root_element = if self.root_cached {
+            root.cached(crate::StyleRefinement::default().size_full())
+                .into_any_element()
+        } else {
+            root.into_any_element()
+        };
         let root_layout_id = root_element.request_layout(self, cx);
         self.layout_engine
             .as_mut()
@@ -3218,7 +3444,7 @@ impl Window {
                     });
                     self.next_frame.deferred_draws[deferred_draw_ix].element = Some(element);
                 } else {
-                    self.reuse_prepaint(prepaint_range);
+                    self.reuse_prepaint(prepaint_range, cx);
                 }
                 let prepaint_end = self.prepaint_index();
                 self.next_frame.deferred_draws[deferred_draw_ix].prepaint_range =
@@ -3261,7 +3487,11 @@ impl Window {
                     })
                 })
             } else {
-                self.reuse_paint(deferred_draw.paint_range.clone());
+                self.reuse_paint(
+                    deferred_draw.paint_range.clone(),
+                    deferred_draw.previous_nodes.clone(),
+                    cx,
+                );
             }
             let paint_end = self.paint_index();
             deferred_draw.paint_range = paint_start..paint_end;
@@ -3288,7 +3518,197 @@ impl Window {
         }
     }
 
-    pub(crate) fn reuse_prepaint(&mut self, range: Range<PrepaintStateIndex>) {
+    /// Reuse a cached subtree's prepaint output from the previous frame,
+    /// drawing afresh the dirty cached views inside it.
+    pub(crate) fn reuse_prepaint(&mut self, range: Range<PrepaintStateIndex>, cx: &mut App) {
+        let mut reused = ReusedSubtree::default();
+        self.reuse_prepaint_around_dirty_views(range, &mut reused, cx);
+        self.next_frame.dispatch_tree.finish_reuse(&mut reused);
+        if reused.contains_focus() {
+            self.next_frame.focus = self.focus;
+        }
+    }
+
+    fn reuse_prepaint_around_dirty_views(
+        &mut self,
+        range: Range<PrepaintStateIndex>,
+        reused: &mut ReusedSubtree,
+        cx: &mut App,
+    ) {
+        let within = range.start.dispatch_tree_index..range.end.dispatch_tree_index;
+        let mut cursor = range.start.clone();
+        for ix in self.rendered_frame.cached_views.top_level_within(within) {
+            let record = &self.rendered_frame.cached_views.records[ix];
+            let entity = record.view.entity_id();
+            let previous = record.prepaint.clone();
+            let previous_node = record.node;
+
+            // Copy up to and including the view's own node, which stays open.
+            self.copy_prepaint(cursor..previous.start.clone(), reused);
+            debug_assert_eq!(reused.open_node(), Some(previous_node));
+            let node = self.next_frame.dispatch_tree.active_node_id().unwrap();
+            let start = self.prepaint_index();
+            let (accessed, reads) = if self.dirty_views.contains(&entity) {
+                self.prepaint_spliced_view(ix, cx)
+            } else {
+                self.reuse_prepaint_around_dirty_views(previous.clone(), reused, cx);
+                let record = &self.rendered_frame.cached_views.records[ix];
+                cx.entities.extend_accessed(&record.accessed);
+                (record.accessed.clone(), record.reads.clone())
+            };
+            let end = self.prepaint_index();
+
+            let record = &self.rendered_frame.cached_views.records[ix];
+            let record = CachedViewRecord {
+                view: record.view.clone(),
+                global_id: record.global_id.clone(),
+                node,
+                bounds: record.bounds,
+                content_mask: record.content_mask.clone(),
+                text_style_stack: record.text_style_stack.clone(),
+                rem_size: record.rem_size,
+                opacity: record.opacity,
+                image_cache_stack: record.image_cache_stack.clone(),
+                prepaint: start..end,
+                paint: None,
+                accessed,
+                reads,
+            };
+            self.next_frame.cached_views.push(entity, record);
+            cursor = previous.end;
+        }
+        self.copy_prepaint(cursor..range.end, reused);
+    }
+
+    /// Draw a dirty cached view afresh where it was drawn last frame, inside
+    /// an ancestor whose output is being reused around it.
+    fn prepaint_spliced_view(
+        &mut self,
+        ix: usize,
+        cx: &mut App,
+    ) -> (Rc<FxHashSet<EntityId>>, Rc<FxHashSet<EntityId>>) {
+        let record = &self.rendered_frame.cached_views.records[ix];
+        let view = record.view.clone();
+        let bounds = record.bounds;
+        let rem_size = record.rem_size;
+        let element_id_stack =
+            mem::replace(&mut self.element_id_stack, record.global_id.0.iter().cloned().collect());
+        let text_style_stack =
+            mem::replace(&mut self.text_style_stack, record.text_style_stack.clone());
+        let content_mask_stack =
+            mem::replace(&mut self.content_mask_stack, vec![record.content_mask.clone()]);
+        let image_cache_stack =
+            mem::replace(&mut self.image_cache_stack, record.image_cache_stack.clone());
+        let opacity = mem::replace(&mut self.element_opacity, record.opacity);
+
+        let entity = view.entity_id();
+        let (element, accessed, reads) = self.with_rem_size(Some(rem_size), |window| {
+            window.with_rendered_view(entity, |window| {
+                window.render_cached_view(bounds, cx, |window, cx| {
+                    crate::View::render(view, window, cx).into_any_element()
+                })
+            })
+        });
+
+        self.element_opacity = opacity;
+        self.image_cache_stack = image_cache_stack;
+        self.content_mask_stack = content_mask_stack;
+        self.text_style_stack = text_style_stack;
+        self.element_id_stack = element_id_stack;
+        self.spliced_elements.insert(entity, element);
+        (accessed, reads)
+    }
+
+    /// Render, lay out and prepaint a cached view's content at `bounds`,
+    /// returning the entities its subtree accessed and those its own render
+    /// read (nested cached views keep their reads to themselves).
+    pub(crate) fn render_cached_view(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        cx: &mut App,
+        render: impl FnOnce(&mut Window, &mut App) -> AnyElement,
+    ) -> (AnyElement, Rc<FxHashSet<EntityId>>, Rc<FxHashSet<EntityId>>) {
+        let outer_accessed = mem::take(cx.entities.accessed_entities.get_mut());
+        let outer_reads = mem::take(cx.entities.read_entities.get_mut());
+
+        let mut element = render(self, cx);
+        element.layout_as_root(bounds.size.into(), self, cx);
+        element.prepaint_at(bounds.origin, self, cx);
+
+        let accessed = mem::replace(cx.entities.accessed_entities.get_mut(), outer_accessed);
+        let reads = mem::replace(cx.entities.read_entities.get_mut(), outer_reads);
+        cx.entities.extend_accessed(&accessed);
+        (element, Rc::new(accessed), Rc::new(reads))
+    }
+
+    /// Record a cached view drawn in the next frame, whether rendered or reused.
+    pub(crate) fn record_cached_view(
+        &mut self,
+        context: CachedViewContext,
+        node: DispatchNodeId,
+        prepaint: Range<PrepaintStateIndex>,
+    ) {
+        let entity = context.view.entity_id();
+        let record = CachedViewRecord {
+            view: context.view,
+            global_id: context.global_id,
+            node,
+            bounds: context.bounds,
+            content_mask: self.content_mask(),
+            text_style_stack: self.text_style_stack.clone(),
+            rem_size: self.rem_size(),
+            opacity: self.element_opacity,
+            image_cache_stack: self.image_cache_stack.clone(),
+            prepaint,
+            paint: None,
+            accessed: context.accessed,
+            reads: context.reads,
+        };
+        self.next_frame.cached_views.push(entity, record);
+    }
+
+    /// Note where a cached view's paint output landed in the next frame.
+    pub(crate) fn record_cached_view_paint(&mut self, entity: EntityId, paint: Range<PaintIndex>) {
+        if let Some(record) = self.next_frame.cached_views.get_mut(entity) {
+            record.paint = Some(paint);
+        }
+    }
+
+    fn previous_cached_view(&self, entity: EntityId) -> Option<&CachedViewRecord> {
+        let views = &self.rendered_frame.cached_views;
+        views
+            .is_spliceable(entity)
+            .then(|| &views.records[views.by_view[&entity].unwrap()])
+    }
+
+    /// Where a cached view's prepaint output went last frame, if it can be reused.
+    pub(crate) fn previous_cached_view_prepaint(
+        &self,
+        entity: EntityId,
+    ) -> Option<Range<PrepaintStateIndex>> {
+        Some(self.previous_cached_view(entity)?.prepaint.clone())
+    }
+
+    /// Where a cached view's paint output went last frame, and its dispatch nodes.
+    pub(crate) fn previous_cached_view_paint(
+        &self,
+        entity: EntityId,
+    ) -> Option<(Range<PaintIndex>, Range<usize>)> {
+        let record = self.previous_cached_view(entity)?;
+        let prepaint = &record.prepaint;
+        Some((
+            record.paint.clone()?,
+            prepaint.start.dispatch_tree_index..prepaint.end.dispatch_tree_index,
+        ))
+    }
+
+    /// Whether `entity` was notified during this draw, after dirty views were collected.
+    pub(crate) fn has_pending_invalidation(&self, entity: EntityId) -> bool {
+        let inner = self.invalidator.inner.borrow();
+        inner.dirty_views.contains(&entity) || inner.redraw_views.contains(&entity)
+    }
+
+    fn copy_prepaint(&mut self, range: Range<PrepaintStateIndex>, reused: &mut ReusedSubtree) {
         self.next_frame.hitboxes.extend(
             self.rendered_frame.hitboxes[range.start.hitboxes_index..range.end.hitboxes_index]
                 .iter()
@@ -3309,15 +3729,12 @@ impl Window {
         self.text_system
             .reuse_layouts(range.start.line_layout_index..range.end.line_layout_index);
 
-        let reused_subtree = self.next_frame.dispatch_tree.reuse_subtree(
+        self.next_frame.dispatch_tree.reuse_nodes(
+            reused,
             range.start.dispatch_tree_index..range.end.dispatch_tree_index,
             &mut self.rendered_frame.dispatch_tree,
             self.focus,
         );
-
-        if reused_subtree.contains_focus() {
-            self.next_frame.focus = self.focus;
-        }
 
         self.next_frame.deferred_draws.extend(
             self.rendered_frame.deferred_draws
@@ -3325,7 +3742,9 @@ impl Window {
                 .iter()
                 .map(|deferred_draw| DeferredDraw {
                     current_view: deferred_draw.current_view,
-                    parent_node: reused_subtree.refresh_node_id(deferred_draw.parent_node),
+                    parent_node: reused.refresh_node_id(deferred_draw.parent_node),
+                    previous_nodes: deferred_draw.prepaint_range.start.dispatch_tree_index
+                        ..deferred_draw.prepaint_range.end.dispatch_tree_index,
                     element_id_stack: deferred_draw.element_id_stack.clone(),
                     text_style_stack: deferred_draw.text_style_stack.clone(),
                     content_mask: deferred_draw.content_mask,
@@ -3352,7 +3771,69 @@ impl Window {
         }
     }
 
-    pub(crate) fn reuse_paint(&mut self, range: Range<PaintIndex>) {
+    /// Reuse a cached subtree's paint output from the previous frame, painting
+    /// the cached views inside it that prepaint drew afresh. `within` holds
+    /// the subtree's dispatch nodes in the previous frame.
+    pub(crate) fn reuse_paint(
+        &mut self,
+        range: Range<PaintIndex>,
+        within: Range<usize>,
+        cx: &mut App,
+    ) {
+        let mut cursor = range.start.clone();
+        let views = self
+            .rendered_frame
+            .cached_views
+            .top_level_painted_within(within, &range);
+        for ix in views {
+            let record = &self.rendered_frame.cached_views.records[ix];
+            let entity = record.view.entity_id();
+            let previous = record.paint.clone().unwrap();
+            let previous_nodes = self.rendered_frame.cached_views.dispatch_range(ix);
+
+            self.copy_paint(cursor..previous.start.clone());
+            let start = self.paint_index();
+            if let Some(element) = self.spliced_elements.remove(&entity) {
+                self.paint_spliced_view(entity, element, cx);
+            } else {
+                self.reuse_paint(previous.clone(), previous_nodes, cx);
+            }
+            let end = self.paint_index();
+            self.record_cached_view_paint(entity, start..end);
+            cursor = previous.end;
+        }
+        self.copy_paint(cursor..range.end);
+    }
+
+    fn paint_spliced_view(&mut self, entity: EntityId, mut element: AnyElement, cx: &mut App) {
+        let Some(record) = self.next_frame.cached_views.get_mut(entity) else {
+            return;
+        };
+        let node = record.node;
+        let rem_size = record.rem_size;
+        let element_id_stack =
+            mem::replace(&mut self.element_id_stack, record.global_id.0.iter().cloned().collect());
+        let text_style_stack =
+            mem::replace(&mut self.text_style_stack, record.text_style_stack.clone());
+        let content_mask_stack =
+            mem::replace(&mut self.content_mask_stack, vec![record.content_mask.clone()]);
+        let image_cache_stack =
+            mem::replace(&mut self.image_cache_stack, record.image_cache_stack.clone());
+        let opacity = mem::replace(&mut self.element_opacity, record.opacity);
+
+        self.next_frame.dispatch_tree.set_active_node(node);
+        self.with_rem_size(Some(rem_size), |window| {
+            window.with_rendered_view(entity, |window| element.paint(window, cx))
+        });
+
+        self.element_opacity = opacity;
+        self.image_cache_stack = image_cache_stack;
+        self.content_mask_stack = content_mask_stack;
+        self.text_style_stack = text_style_stack;
+        self.element_id_stack = element_id_stack;
+    }
+
+    fn copy_paint(&mut self, range: Range<PaintIndex>) {
         self.next_frame.presentation_callbacks.extend(
             self.rendered_frame.presentation_callbacks
                 [range.start.presentation_callbacks_index..range.end.presentation_callbacks_index]
@@ -3996,6 +4477,7 @@ impl Window {
         self.next_frame.deferred_draws.push(DeferredDraw {
             current_view: self.current_view(),
             parent_node,
+            previous_nodes: 0..0,
             element_id_stack: self.element_id_stack.clone(),
             text_style_stack: self.text_style_stack.clone(),
             content_mask,

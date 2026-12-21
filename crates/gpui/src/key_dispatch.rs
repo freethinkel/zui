@@ -90,25 +90,36 @@ pub(crate) struct DispatchNode {
     parent: Option<DispatchNodeId>,
 }
 
+/// A subtree copied from the previous frame, possibly in several pieces with
+/// freshly drawn subtrees between them (a dirty cached view spliced into a
+/// reused ancestor). Between pieces the copied ancestors stay on the node
+/// stack, so a fresh subtree hangs from the node it hung from before.
+#[derive(Default)]
 pub(crate) struct ReusedSubtree {
-    old_range: Range<usize>,
-    new_range: Range<usize>,
+    /// Each copied piece: its node range in the previous frame, and where it starts now.
+    pieces: SmallVec<[(Range<usize>, usize); 4]>,
+    source_stack: Vec<DispatchNodeId>,
     contains_focus: bool,
 }
 
 impl ReusedSubtree {
     pub fn refresh_node_id(&self, node_id: DispatchNodeId) -> DispatchNodeId {
-        debug_assert!(
-            self.old_range.contains(&node_id.0),
-            "node {} was not part of the reused subtree {:?}",
-            node_id.0,
-            self.old_range
-        );
-        DispatchNodeId((node_id.0 - self.old_range.start) + self.new_range.start)
+        let (old_range, new_start) = self
+            .pieces
+            .iter()
+            .find(|(old_range, _)| old_range.contains(&node_id.0))
+            .unwrap_or_else(|| panic!("node {} was not part of the reused subtree", node_id.0));
+        DispatchNodeId(node_id.0 - old_range.start + new_start)
     }
 
     pub fn contains_focus(&self) -> bool {
         self.contains_focus
+    }
+
+    /// The previous-frame node that the most recently copied node is, or
+    /// hangs from, while it's still open.
+    pub fn open_node(&self) -> Option<DispatchNodeId> {
+        self.source_stack.last().copied()
     }
 }
 
@@ -261,16 +272,17 @@ impl DispatchTree {
         target.modifiers_changed_listeners = mem::take(&mut source.modifiers_changed_listeners);
     }
 
-    pub fn reuse_subtree(
+    /// Copy the nodes in `old_range` from `source`, continuing `reused`: nodes
+    /// whose parent is still open from an earlier piece attach to it.
+    pub fn reuse_nodes(
         &mut self,
+        reused: &mut ReusedSubtree,
         old_range: Range<usize>,
         source: &mut Self,
         focus: Option<FocusId>,
-    ) -> ReusedSubtree {
-        let new_range = self.nodes.len()..self.nodes.len() + old_range.len();
-
-        let mut contains_focus = false;
-        let mut source_stack = vec![];
+    ) {
+        reused.pieces.push((old_range.clone(), self.nodes.len()));
+        let source_stack = &mut reused.source_stack;
         for (source_node_id, source_node) in source
             .nodes
             .iter_mut()
@@ -290,20 +302,16 @@ impl DispatchTree {
 
             source_stack.push(source_node_id);
             if source_node.focus_id.is_some() && source_node.focus_id == focus {
-                contains_focus = true;
+                reused.contains_focus = true;
             }
             self.move_node(source_node);
         }
+    }
 
-        while !source_stack.is_empty() {
-            source_stack.pop();
+    /// Close the nodes a reuse left open.
+    pub fn finish_reuse(&mut self, reused: &mut ReusedSubtree) {
+        while reused.source_stack.pop().is_some() {
             self.pop_node();
-        }
-
-        ReusedSubtree {
-            old_range,
-            new_range,
-            contains_focus,
         }
     }
 

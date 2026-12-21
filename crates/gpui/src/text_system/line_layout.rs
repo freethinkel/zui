@@ -433,6 +433,16 @@ pub(crate) struct LineLayoutIndex {
     wrapped_lines_by_hash_index: usize,
 }
 
+impl LineLayoutIndex {
+    /// The sum of the indices: layouts only grow, so this orders positions.
+    pub(crate) fn position(&self) -> usize {
+        self.lines_index
+            + self.wrapped_lines_index
+            + self.lines_by_hash_index
+            + self.wrapped_lines_by_hash_index
+    }
+}
+
 impl LineLayoutCache {
     pub fn new(platform_text_system: Arc<dyn PlatformTextSystem>) -> Self {
         Self {

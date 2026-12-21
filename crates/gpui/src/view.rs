@@ -1,13 +1,14 @@
 use crate::{
-    AnyElement, AnyEntity, AnyWeakEntity, App, Bounds, ContentMask, Context, Element, ElementId,
-    Entity, EntityId, GlobalElementId, InspectorElementId, IntoElement, LayoutId, PaintIndex,
-    Pixels, PrepaintStateIndex, Render, RenderOnce, Style, StyleRefinement, TextStyle, WeakEntity,
+    AnyElement, AnyEntity, AnyWeakEntity, App, Bounds, CachedViewContext, ContentMask, Context,
+    Element, ElementId, Entity, EntityId, GlobalElementId, InspectorElementId, IntoElement,
+    LayoutId, Pixels, PrepaintStateIndex, Render, RenderOnce, Style, StyleRefinement,
+    TextStyle, WeakEntity,
 };
 use crate::{Empty, Window};
 use anyhow::Result;
 use collections::FxHashSet;
 use refineable::Refineable;
-use std::mem;
+use std::rc::Rc;
 use std::{any::TypeId, fmt, ops::Range};
 
 /// A dynamically-typed view handle that can be downcast to a specific `Entity<V>`.
@@ -89,6 +90,10 @@ impl View for AnyView {
 
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         (self.render)(&self, window, cx)
+    }
+
+    fn to_any_view(&self) -> Option<AnyView> {
+        Some(self.clone())
     }
 }
 
@@ -192,6 +197,12 @@ pub trait View: 'static + Sized {
 
     /// Render this view into an element tree, consuming `self`.
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement;
+
+    /// This view as an [`AnyView`], if it's entity-backed: a cached view that
+    /// can be rendered again on its own can be redrawn without its ancestors.
+    fn to_any_view(&self) -> Option<AnyView> {
+        None
+    }
 }
 
 /// A stateless component (`RenderOnce`) is a `View` with no identity.
@@ -217,6 +228,10 @@ impl<T: Render> View for Entity<T> {
         self.update(cx, |this, cx| {
             Render::render(this, window, cx).into_any_element()
         })
+    }
+
+    fn to_any_view(&self) -> Option<AnyView> {
+        Some(self.clone().into())
     }
 }
 
@@ -283,10 +298,11 @@ impl<V: View> IntoElement for ViewElement<V> {
 }
 
 struct ViewElementState {
+    /// Where this frame's prepaint output went.
     prepaint_range: Range<PrepaintStateIndex>,
-    paint_range: Range<PaintIndex>,
     cache_key: ViewElementCacheKey,
-    accessed_entities: FxHashSet<EntityId>,
+    accessed_entities: Rc<FxHashSet<EntityId>>,
+    reads: Rc<FxHashSet<EntityId>>,
 }
 
 struct ViewElementCacheKey {
@@ -383,53 +399,68 @@ impl<V: View> Element for ViewElement<V> {
                         let content_mask = window.content_mask();
                         let text_style = window.text_style();
 
+                        let node = window.next_frame.dispatch_tree.active_node_id().unwrap();
+                        let any_view = self.view.as_ref().and_then(View::to_any_view);
+                        let record = |window: &mut Window, state: &ViewElementState| {
+                            if let Some(view) = any_view {
+                                window.record_cached_view(
+                                    CachedViewContext {
+                                        view,
+                                        global_id: global_id.unwrap().clone(),
+                                        bounds,
+                                        accessed: state.accessed_entities.clone(),
+                                        reads: state.reads.clone(),
+                                    },
+                                    node,
+                                    state.prepaint_range.clone(),
+                                );
+                            }
+                        };
+
+                        // Reuse goes by the previous frame's record of this
+                        // view, which is current even when an ancestor reused
+                        // it, so a cached view inside a freshly rendered one
+                        // can be reused too.
                         if let Some(mut element_state) = element_state
                             && element_state.cache_key.bounds == bounds
                             && element_state.cache_key.content_mask == content_mask
                             && element_state.cache_key.text_style == text_style
                             && !window.dirty_views.contains(&entity_id)
+                            && !window.has_pending_invalidation(entity_id)
                             && !window.refreshing
+                            && let Some(previous) = window.previous_cached_view_prepaint(entity_id)
                         {
                             let prepaint_start = window.prepaint_index();
-                            window.reuse_prepaint(element_state.prepaint_range.clone());
+                            window.reuse_prepaint(previous, cx);
                             cx.entities
                                 .extend_accessed(&element_state.accessed_entities);
                             let prepaint_end = window.prepaint_index();
                             element_state.prepaint_range = prepaint_start..prepaint_end;
+                            record(window, &element_state);
 
                             return (None, element_state);
                         }
 
-                        let refreshing = mem::replace(&mut window.refreshing, true);
                         let prepaint_start = window.prepaint_index();
-                        let (mut element, accessed_entities) = cx.detect_accessed_entities(|cx| {
-                            let mut element = self
-                                .view
-                                .take()
-                                .unwrap()
-                                .render(window, cx)
-                                .into_any_element();
-                            element.layout_as_root(bounds.size.into(), window, cx);
-                            element.prepaint_at(bounds.origin, window, cx);
-                            element
-                        });
-
+                        let view = self.view.take().unwrap();
+                        let (element, accessed_entities, reads) =
+                            window.render_cached_view(bounds, cx, |window, cx| {
+                                view.render(window, cx).into_any_element()
+                            });
                         let prepaint_end = window.prepaint_index();
-                        window.refreshing = refreshing;
 
-                        (
-                            Some(element),
-                            ViewElementState {
-                                accessed_entities,
-                                prepaint_range: prepaint_start..prepaint_end,
-                                paint_range: PaintIndex::default()..PaintIndex::default(),
-                                cache_key: ViewElementCacheKey {
-                                    bounds,
-                                    content_mask,
-                                    text_style,
-                                },
+                        let element_state = ViewElementState {
+                            accessed_entities,
+                            reads,
+                            prepaint_range: prepaint_start..prepaint_end,
+                            cache_key: ViewElementCacheKey {
+                                bounds,
+                                content_mask,
+                                text_style,
                             },
-                        )
+                        };
+                        record(window, &element_state);
+                        (Some(element), element_state)
                     },
                 )
             })
@@ -447,7 +478,7 @@ impl<V: View> Element for ViewElement<V> {
 
     fn paint(
         &mut self,
-        global_id: Option<&GlobalElementId>,
+        _global_id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
         _bounds: Bounds<Pixels>,
         _request_layout: &mut Self::RequestLayoutState,
@@ -460,27 +491,17 @@ impl<V: View> Element for ViewElement<V> {
             window.with_rendered_view(entity_id, |window| {
                 let caching_disabled = window.is_inspector_picking(cx);
                 if self.cached_style.is_some() && !caching_disabled {
-                    window.with_element_state::<ViewElementState, _>(
-                        global_id.unwrap(),
-                        |element_state, window| {
-                            let mut element_state = element_state.unwrap();
-
-                            let paint_start = window.paint_index();
-
-                            if let Some(element) = element {
-                                let refreshing = mem::replace(&mut window.refreshing, true);
-                                element.paint(window, cx);
-                                window.refreshing = refreshing;
-                            } else {
-                                window.reuse_paint(element_state.paint_range.clone());
-                            }
-
-                            let paint_end = window.paint_index();
-                            element_state.paint_range = paint_start..paint_end;
-
-                            ((), element_state)
-                        },
-                    )
+                    let paint_start = window.paint_index();
+                    if let Some(element) = element {
+                        element.paint(window, cx);
+                    } else {
+                        let (previous, previous_nodes) = window
+                            .previous_cached_view_paint(entity_id)
+                            .expect("a reused cached view was painted last frame");
+                        window.reuse_paint(previous, previous_nodes, cx);
+                    }
+                    let paint_end = window.paint_index();
+                    window.record_cached_view_paint(entity_id, paint_start..paint_end);
                 } else {
                     element.as_mut().unwrap().paint(window, cx);
                 }
@@ -503,5 +524,351 @@ pub struct EmptyView;
 impl Render for EmptyView {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         Empty
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        Context, Entity, EntityId, Modifiers, StyleRefinement, TestAppContext, VisualTestContext,
+        Window, anchored, deferred, div, point, prelude::*, px,
+    };
+    use std::{cell::Cell, rc::Rc};
+
+    #[derive(Default)]
+    struct Counts {
+        root_renders: Cell<usize>,
+        panel_renders: Cell<usize>,
+        middle_renders: Cell<usize>,
+        spinner_renders: Cell<usize>,
+        before_clicks: Cell<usize>,
+        after_clicks: Cell<usize>,
+        spinner_clicks: Cell<usize>,
+    }
+
+    struct Spinner {
+        width: f32,
+        selector: &'static str,
+        counts: Rc<Counts>,
+    }
+
+    impl Render for Spinner {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let counts = self.counts.clone();
+            counts.spinner_renders.set(counts.spinner_renders.get() + 1);
+            let selector = self.selector;
+            div()
+                .id("spinner")
+                .debug_selector(move || selector.into())
+                .w(px(self.width))
+                .h(px(20.))
+                .on_click(move |_, _, _| counts.spinner_clicks.set(counts.spinner_clicks.get() + 1))
+        }
+    }
+
+    /// A cached view between the panel and a spinner.
+    struct Middle {
+        spinner: Entity<Spinner>,
+        counts: Rc<Counts>,
+    }
+
+    impl Render for Middle {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.counts
+                .middle_renders
+                .set(self.counts.middle_renders.get() + 1);
+            div().size_full().child(
+                self.spinner
+                    .clone()
+                    .cached(StyleRefinement::default().w(px(100.)).h(px(20.))),
+            )
+        }
+    }
+
+    struct Panel {
+        spinner: Entity<Spinner>,
+        middle: Option<Entity<Middle>>,
+        popover: Option<Entity<Spinner>>,
+        reads_spinner: bool,
+        counts: Rc<Counts>,
+    }
+
+    impl Render for Panel {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let counts = self.counts.clone();
+            counts.panel_renders.set(counts.panel_renders.get() + 1);
+            let label_width = if self.reads_spinner {
+                self.spinner.read(cx).width
+            } else {
+                10.
+            };
+            let before_counts = counts.clone();
+            div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .child(
+                    div()
+                        .id("before")
+                        .debug_selector(|| "LABEL".into())
+                        .w(px(label_width))
+                        .h(px(20.))
+                        .on_click(move |_, _, _| {
+                            before_counts
+                                .before_clicks
+                                .set(before_counts.before_clicks.get() + 1)
+                        }),
+                )
+                .child(
+                    self.spinner
+                        .clone()
+                        .cached(StyleRefinement::default().w(px(100.)).h(px(20.))),
+                )
+                .child(
+                    div()
+                        .id("after")
+                        .w(px(100.))
+                        .h(px(20.))
+                        .on_click(move |_, _, _| {
+                            counts.after_clicks.set(counts.after_clicks.get() + 1)
+                        }),
+                )
+                .children(self.middle.clone().map(|middle| {
+                    middle.cached(StyleRefinement::default().w(px(100.)).h(px(20.)))
+                }))
+                .children(self.popover.clone().map(|popover| {
+                    deferred(anchored().position(point(px(300.), px(300.))).child(
+                        div()
+                            .w(px(100.))
+                            .h(px(20.))
+                            .child(popover.cached(StyleRefinement::default().w(px(100.)).h(px(20.)))),
+                    ))
+                }))
+        }
+    }
+
+    struct Root {
+        panel: Entity<Panel>,
+        counts: Rc<Counts>,
+    }
+
+    impl Render for Root {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.counts.root_renders.set(self.counts.root_renders.get() + 1);
+            div().size_full().child(
+                self.panel
+                    .clone()
+                    .cached(StyleRefinement::default().size_full()),
+            )
+        }
+    }
+
+    struct Fixture {
+        root: Entity<Root>,
+        panel: Entity<Panel>,
+        spinner: Entity<Spinner>,
+        counts: Rc<Counts>,
+    }
+
+    fn open<'a>(
+        cx: &'a mut TestAppContext,
+        configure: impl FnOnce(&mut Panel, &mut Context<Root>),
+    ) -> (Fixture, &'a mut VisualTestContext) {
+        let counts = Rc::new(Counts::default());
+        let spinner_counts = counts.clone();
+        let (root, cx) = cx.add_window_view(|_, cx| {
+            let spinner = cx.new(|_| Spinner {
+                width: 10.,
+                selector: "SPINNER",
+                counts: spinner_counts.clone(),
+            });
+            let mut panel = Panel {
+                spinner,
+                middle: None,
+                popover: None,
+                reads_spinner: false,
+                counts: spinner_counts.clone(),
+            };
+            configure(&mut panel, cx);
+            Root {
+                panel: cx.new(|_| panel),
+                counts: spinner_counts,
+            }
+        });
+        let panel = cx.read(|cx| root.read(cx).panel.clone());
+        let spinner = cx.read(|cx| panel.read(cx).spinner.clone());
+        (
+            Fixture {
+                root,
+                panel,
+                spinner,
+                counts,
+            },
+            cx,
+        )
+    }
+
+    fn grow(spinner: &Entity<Spinner>, cx: &mut VisualTestContext) {
+        spinner.update(cx, |spinner, cx| {
+            spinner.width += 5.;
+            cx.notify();
+        });
+        cx.run_until_parked();
+    }
+
+    fn view_path(entity: EntityId, cx: &mut VisualTestContext) -> Vec<EntityId> {
+        cx.update(|window, _| {
+            window
+                .rendered_frame
+                .dispatch_tree
+                .view_path_reversed(entity)
+                .collect()
+        })
+    }
+
+    #[gpui::test]
+    fn test_dirty_cached_view_redraws_without_its_ancestors(cx: &mut TestAppContext) {
+        let (f, cx) = open(cx, |_, _| {});
+        assert_eq!(f.counts.panel_renders.get(), 1);
+        assert_eq!(f.counts.spinner_renders.get(), 1);
+
+        for frame in 1..=3 {
+            grow(&f.spinner, cx);
+            assert_eq!(f.counts.panel_renders.get(), 1, "frame {frame}");
+            assert_eq!(f.counts.spinner_renders.get(), 1 + frame, "frame {frame}");
+            let width = 10. + 5. * frame as f32;
+            assert_eq!(cx.debug_bounds("SPINNER").unwrap().size.width, px(width));
+        }
+
+        // The spliced subtree hangs where it did, under the panel and root.
+        assert_eq!(
+            view_path(f.spinner.entity_id(), cx),
+            vec![
+                f.spinner.entity_id(),
+                f.panel.entity_id(),
+                f.root.entity_id()
+            ]
+        );
+
+        // Hitboxes and listeners on both sides of the splice still work.
+        cx.simulate_click(point(px(5.), px(5.)), Modifiers::none());
+        cx.simulate_click(point(px(5.), px(25.)), Modifiers::none());
+        cx.simulate_click(point(px(5.), px(45.)), Modifiers::none());
+        assert_eq!(f.counts.before_clicks.get(), 1);
+        assert_eq!(f.counts.spinner_clicks.get(), 1);
+        assert_eq!(f.counts.after_clicks.get(), 1);
+
+        // The panel still renders when it's the one notified, reusing its
+        // clean cached spinner.
+        let panel_renders = f.counts.panel_renders.get();
+        let spinner_renders = f.counts.spinner_renders.get();
+        f.panel.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert_eq!(f.counts.panel_renders.get(), panel_renders + 1);
+        assert_eq!(f.counts.spinner_renders.get(), spinner_renders);
+        grow(&f.spinner, cx);
+        assert_eq!(f.counts.panel_renders.get(), panel_renders + 1);
+        assert_eq!(cx.debug_bounds("SPINNER").unwrap().size.width, px(30.));
+
+        // A spinner reused inside the re-rendered panel still takes clicks.
+        f.panel.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        cx.simulate_click(point(px(5.), px(25.)), Modifiers::none());
+        assert_eq!(f.counts.spinner_clicks.get(), 2);
+    }
+
+    #[gpui::test]
+    fn test_cached_root_renders_only_when_notified(cx: &mut TestAppContext) {
+        let (f, cx) = open(cx, |_, _| {});
+        cx.update(|window, _| window.set_root_cached(true));
+        cx.run_until_parked();
+        let root_renders = f.counts.root_renders.get();
+
+        grow(&f.spinner, cx);
+        grow(&f.spinner, cx);
+        assert_eq!(f.counts.root_renders.get(), root_renders);
+        assert_eq!(cx.debug_bounds("SPINNER").unwrap().size.width, px(20.));
+
+        f.root.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert_eq!(f.counts.root_renders.get(), root_renders + 1);
+        cx.simulate_click(point(px(5.), px(45.)), Modifiers::none());
+        assert_eq!(f.counts.after_clicks.get(), 1);
+    }
+
+    #[gpui::test]
+    fn test_request_redraw_skips_readers(cx: &mut TestAppContext) {
+        let (f, cx) = open(cx, |panel, _| panel.reads_spinner = true);
+        let spinner_renders = f.counts.spinner_renders.get();
+        let spinner = f.spinner.entity_id();
+        cx.update(|_, cx| cx.request_redraw(spinner));
+        cx.run_until_parked();
+        assert_eq!(f.counts.spinner_renders.get(), spinner_renders + 1);
+        assert_eq!(f.counts.panel_renders.get(), 1);
+    }
+
+    #[gpui::test]
+    fn test_view_reading_a_dirty_view_rerenders(cx: &mut TestAppContext) {
+        let (f, cx) = open(cx, |panel, _| panel.reads_spinner = true);
+        grow(&f.spinner, cx);
+        assert_eq!(f.counts.panel_renders.get(), 2);
+        assert_eq!(cx.debug_bounds("LABEL").unwrap().size.width, px(15.));
+    }
+
+    #[gpui::test]
+    fn test_splice_through_nested_and_deferred_cached_views(cx: &mut TestAppContext) {
+        let mut inner = None;
+        let mut popover = None;
+        let (f, cx) = open(cx, |panel, cx| {
+            let counts = panel.counts.clone();
+            let spinner = cx.new(|_| Spinner {
+                width: 10.,
+                selector: "INNER",
+                counts: counts.clone(),
+            });
+            inner = Some(spinner.clone());
+            panel.middle = Some(cx.new(|_| Middle {
+                spinner,
+                counts: counts.clone(),
+            }));
+            let spinner = cx.new(|_| Spinner {
+                width: 10.,
+                selector: "POPOVER",
+                counts,
+            });
+            popover = Some(spinner.clone());
+            panel.popover = Some(spinner);
+        });
+        let (inner, popover) = (inner.unwrap(), popover.unwrap());
+        let renders = f.counts.spinner_renders.get();
+
+        for frame in 1..=2 {
+            grow(&inner, cx);
+            grow(&popover, cx);
+            grow(&f.spinner, cx);
+            assert_eq!(f.counts.panel_renders.get(), 1);
+            assert_eq!(f.counts.middle_renders.get(), 1);
+            assert_eq!(f.counts.spinner_renders.get(), renders + 3 * frame);
+            assert_eq!(cx.debug_bounds("SPINNER").unwrap().size.width, px(10. + 5. * frame as f32));
+        }
+
+        cx.simulate_click(point(px(5.), px(65.)), Modifiers::none());
+        cx.simulate_click(point(px(305.), px(305.)), Modifiers::none());
+        cx.simulate_click(point(px(5.), px(45.)), Modifiers::none());
+        assert_eq!(f.counts.spinner_clicks.get(), 2);
+        assert_eq!(f.counts.after_clicks.get(), 1);
+
+        // Redrawing the middle view redraws its spinner with it. (Clicks
+        // refresh the whole window, so count from here.)
+        let middle = cx.read(|cx| f.panel.read(cx).middle.clone().unwrap());
+        let (panel_renders, middle_renders) =
+            (f.counts.panel_renders.get(), f.counts.middle_renders.get());
+        middle.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert_eq!(f.counts.middle_renders.get(), middle_renders + 1);
+        assert_eq!(f.counts.panel_renders.get(), panel_renders);
+        grow(&inner, cx);
+        assert_eq!(f.counts.middle_renders.get(), middle_renders + 1);
+        assert_eq!(cx.debug_bounds("INNER").unwrap().size.width, px(25.));
     }
 }
